@@ -1,15 +1,16 @@
 #include "World/VoxelLandWorld.h"
 #include "World/VoxelLandWorldCoordinates.h"
+#include "Streaming/Clipmap/VoxelLandClipmapRenderWork.h"
 #if !UE_SERVER
-#include "Rendering/VoxelLandChunkComponent.h"
+#include "Rendering/Components/VoxelLandChunkComponent.h"
 #endif
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
-#include "Generation/VoxelLandGenerator.h"
-#include "Generation/VoxelLandMeshing.h"
-#include "Data/Structs/VoxelLandPublication.h"
-#include "Data/Structs/VoxelLandWorldState.h"
-#include "Data/Structs/VoxelLandTestBarrier.h"
+#include "Generation/Field/VoxelLandGenerator.h"
+#include "Generation/Meshing/VoxelLandMeshing.h"
+#include "Data/World/Streaming/VoxelLandPublication.h"
+#include "Data/World/Streaming/VoxelLandWorldState.h"
+#include "Data/World/Streaming/VoxelLandTestBarrier.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/Pawn.h"
 #include "Camera/PlayerCameraManager.h"
@@ -45,7 +46,9 @@ public:
 	static constexpr int32 MaxRecords = 8192;
 
 	explicit FWorker(TSharedRef<FSharedWork, ESPMode::ThreadSafe> InWork)
-		: Work(InWork) {}
+		: Work(InWork)
+	{
+	}
 
 	virtual uint32 Run() override
 	{
@@ -85,36 +88,52 @@ public:
 				{
 					Done.Error.Code = EVoxelLandErrorCode::InvalidContext;
 				}
-				const EVoxelLandChunkClassification Proof = !Done.Error && Job.bRender
-					                                            ? Current->ClassifyChunkBeforeSampling(Job.Key)
-					                                            : EVoxelLandChunkClassification::NeedsSamples;
-				if (!Done.Error)
+				if (Job.M7Visual)
 				{
-					TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_Generate);
-					Done.Error = Current->GenerateChunkCancellable(Job.Key, *Context, Done.Data,
-						[&] { return Job.Cancel->bCancelled.Load() || Work->bStop.Load(); });
+					const auto IsCancelled = [&] {
+						return Job.Cancel->bCancelled.Load() || Work->bStop.Load();
+					};
+					if (!Done.Error)
+					{
+						Done.Error = BuildM7RenderRevision(
+							*Job.M7Visual, *Current, *Context, Scratch, IsCancelled, Done.M7Visual);
+					}
+					Done.bCancelled = IsCancelled() || Done.Error.Code == EVoxelLandErrorCode::Cancelled;
 				}
-				Done.bCancelled = Job.Cancel->bCancelled.Load() || Work->bStop.Load();
-				if (!Done.Error && !Done.bCancelled && Job.bRender && Proof ==
-				    EVoxelLandChunkClassification::NeedsSamples
-				    && VoxelLandMeshing::Classify(*Done.Data) == EVoxelLandChunkClassification::Surface)
+				else
 				{
-					auto Mesh = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>();
-					const auto Result = VoxelLandMeshing::BuildSurfaceNets(
-						*Done.Data, Current->GetProfile().VoxelSizeCm, Scratch, *Mesh,
-						[&] { return Job.Cancel->bCancelled.Load() || Work->bStop.Load(); }, Current->IsM4Unlimited());
-					if (Result == EVoxelLandMeshResult::Cancelled)
+					const EVoxelLandChunkClassification Proof = !Done.Error && Job.bRender
+																  ? Current->ClassifyChunkBeforeSampling(Job.Key)
+																  : EVoxelLandChunkClassification::NeedsSamples;
+					if (!Done.Error)
 					{
-						Done.bCancelled = true;
+						TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_Generate);
+						Done.Error = Current->GenerateChunkCancellable(Job.Key, *Context, Done.Data,
+							[&] { return Job.Cancel->bCancelled.Load() || Work->bStop.Load(); });
 					}
-					else if (Result == EVoxelLandMeshResult::InvalidInput)
+					Done.bCancelled = Job.Cancel->bCancelled.Load() || Work->bStop.Load();
+					if (!Done.Error && !Done.bCancelled && Job.bRender
+						&& Proof == EVoxelLandChunkClassification::NeedsSamples
+						&& VoxelLandMeshing::Classify(*Done.Data) == EVoxelLandChunkClassification::Surface)
 					{
-						Done.Error.Code = EVoxelLandErrorCode::InvalidParameter;
-						Done.Error.Message = TEXT("Invalid mesh input");
-					}
-					else if (!Mesh->Indices.IsEmpty())
-					{
-						Done.Mesh = Mesh;
+						auto Mesh = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>();
+						const auto Result = VoxelLandMeshing::BuildSurfaceNets(
+							*Done.Data, Current->GetProfile().VoxelSizeCm, Scratch, *Mesh,
+							[&] { return Job.Cancel->bCancelled.Load() || Work->bStop.Load(); },
+							Current->IsM4Unlimited());
+						if (Result == EVoxelLandMeshResult::Cancelled)
+						{
+							Done.bCancelled = true;
+						}
+						else if (Result == EVoxelLandMeshResult::InvalidInput)
+						{
+							Done.Error.Code = EVoxelLandErrorCode::InvalidParameter;
+							Done.Error.Message = TEXT("Invalid mesh input");
+						}
+						else if (!Mesh->Indices.IsEmpty())
+						{
+							Done.Mesh = Mesh;
+						}
 					}
 				}
 			}
@@ -128,7 +147,9 @@ public:
 					Done.Data = Marked;
 				}
 				Job.Barrier->Reached->Trigger();
-				while (!Work->bStop.Load() && !Job.Barrier->Release->Wait(5)) {}
+				while (!Work->bStop.Load() && !Job.Barrier->Release->Wait(5))
+				{
+				}
 			}
 #endif
 			Work->Completed.Enqueue(MoveTemp(Done));
@@ -159,7 +180,7 @@ AVoxelLandRegion::AVoxelLandRegion()
 }
 #if !UE_SERVER
 bool AVoxelLandRegion::Publish(const FIntVector& Key, const FVector& Origin,
-	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material)
+	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material, bool bCurtain)
 {
 	check(IsInGameThread());
 	FVector LocalOrigin;
@@ -167,7 +188,8 @@ bool AVoxelLandRegion::Publish(const FIntVector& Key, const FVector& Origin,
 	{
 		return false;
 	}
-	TObjectPtr<UPrimitiveComponent>& Slot = Components.FindOrAdd(Key);
+	auto& Stream = bCurtain ? CurtainComponents : Components;
+	TObjectPtr<UPrimitiveComponent>& Slot = Stream.FindOrAdd(Key);
 	UVoxelLandChunkComponent* Component = Cast<UVoxelLandChunkComponent>(Slot.Get());
 	if (Slot && !Component)
 	{
@@ -196,15 +218,18 @@ bool AVoxelLandRegion::Publish(const FIntVector& Key, const FVector& Origin,
 
 void AVoxelLandRegion::Remove(const FIntVector& Key)
 {
-	if (TObjectPtr<UPrimitiveComponent>* Found = Components.Find(Key))
+	for (auto* Stream : {&Components, &CurtainComponents})
 	{
-		if (UVoxelLandChunkComponent* Component = Cast<UVoxelLandChunkComponent>(Found->Get()))
+		if (TObjectPtr<UPrimitiveComponent>* Found = Stream->Find(Key))
 		{
-			Component->SetVisibility(false);
-			Component->ClearMesh();
-			Component->DestroyComponent();
+			if (UVoxelLandChunkComponent* Component = Cast<UVoxelLandChunkComponent>(Found->Get()))
+			{
+				Component->SetVisibility(false);
+				Component->ClearMesh();
+				Component->DestroyComponent();
+			}
+			Stream->Remove(Key);
 		}
-		Components.Remove(Key);
 	}
 }
 
@@ -216,22 +241,28 @@ bool AVoxelLandRegion::IsChunkEffectivelyVisible(const FIntVector& Key) const
 
 void AVoxelLandRegion::SetTerrainMaterial(UMaterialInterface* Material)
 {
-	for (auto& Pair : Components)
+	for (auto* Stream : {&Components, &CurtainComponents})
 	{
-		if (Pair.Value)
+		for (auto& Pair : *Stream)
 		{
-			Pair.Value->SetMaterial(0, Material);
+			if (Pair.Value)
+			{
+				Pair.Value->SetMaterial(0, Material);
+			}
 		}
 	}
 }
 #else
 bool AVoxelLandRegion::Publish(const FIntVector&, const FVector&,
-	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe>, UMaterialInterface*)
+	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe>, UMaterialInterface*, bool)
 {
 	return false;
 }
 void AVoxelLandRegion::Remove(const FIntVector&) {}
-bool AVoxelLandRegion::IsChunkEffectivelyVisible(const FIntVector&) const { return false; }
+bool AVoxelLandRegion::IsChunkEffectivelyVisible(const FIntVector&) const
+{
+	return false;
+}
 void AVoxelLandRegion::SetTerrainMaterial(UMaterialInterface*) {}
 #endif
 
@@ -242,7 +273,10 @@ AVoxelLandWorld::AVoxelLandWorld()
 	SetActorEnableCollision(false);
 }
 
-AVoxelLandWorld::AVoxelLandWorld(FVTableHelper& Helper) : Super(Helper) {}
+AVoxelLandWorld::AVoxelLandWorld(FVTableHelper& Helper)
+	: Super(Helper)
+{
+}
 AVoxelLandWorld::~AVoxelLandWorld() = default;
 
 void AVoxelLandWorld::BeginPlay()
@@ -324,49 +358,57 @@ bool AVoxelLandWorld::GetM6WorldIdentity(TArray<uint8>& OutIdentity) const
 	return true;
 }
 
-bool AVoxelLandWorld::TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
-	const FVoxelLandChunkKey* Startup, TArray<uint8> M6Identity)
+bool AVoxelLandWorld::ConfigureClipmap(FVoxelLandWorldState& Candidate)
 {
-	check(IsInGameThread());
-	UWorld* World = GetWorld();
-	if (bLifecycleEnded || IsActorBeingDestroyed() || HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) || !World
-	    || World->bIsTearingDown)
+#if !UE_SERVER
+	if (bEnableM7Clipmap && !Candidate.bServer)
 	{
-		return false;
-	}
-	if (!Generator)
-	{
-		LastInitializationError = TEXT("Generator is missing.");
-		return false;
-	}
-	TUniquePtr<FVoxelLandWorldState> Candidate = MakeUnique<FVoxelLandWorldState>();
-	Candidate->Generator = Generator;
-	Candidate->M6Identity = MoveTemp(M6Identity);
-	Candidate->bServer = bDataOnly || GetNetMode() == NM_DedicatedServer;
-	Candidate->RegionDimensions = FIntVector(
-		FMath::Clamp(RegionSize.X, 1, 32), FMath::Clamp(RegionSize.Y, 1, 32), FMath::Clamp(RegionSize.Z, 1, 8));
-	if (Startup)
-	{
-		if (Startup->LOD != 0 || !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
-				Startup->Coordinate, Generator->GetProfile().VoxelSizeCm, Generator->IsM4Unlimited()))
+		if (!Candidate.Generator->SupportsM7CompletedField())
 		{
-			LastInitializationError = TEXT("Startup chunk exceeds the supported coordinate range.");
+			LastInitializationError = TEXT("The M7 clipmap requires supported ordinary finite or local M4 terrain.");
 			return false;
 		}
-		if (const FVoxelLandError Error = Generator->ValidateM4ChunkDemand(*Startup))
-		{
-			LastInitializationError = FString::Printf(TEXT("Startup chunk is invalid: %s"), *Error.Message);
-			return false;
-		}
-		FRecord& Record = Candidate->Records.Add(*Startup);
-		Record.bExplicit = true;
-		Record.bQueued = true;
-		Candidate->bDemandComplete = false;
+		Candidate.M7Visual = MakeUnique<FM7VisualState>();
+		FVoxelLandM7ClipmapSettings& Clipmap = Candidate.M7Visual->Settings;
+		Clipmap.BaseVoxelSizeCm = Candidate.Generator->GetProfile().VoxelSizeCm;
+		Clipmap.MaxLod = FMath::Min<uint8>(M7MaxLOD, 5);
+		Clipmap.HorizontalRadiusCm = M7HorizontalRadiusCm;
+		Clipmap.FirstSplitDistanceCm = FMath::Min(Clipmap.FirstSplitDistanceCm, Clipmap.HorizontalRadiusCm);
+		Clipmap.VerticalRadiusCm = M7VerticalRadiusCm;
+		Clipmap.MaxLeaves = FMath::Clamp(M7MaxLeaves, 8, 1024);
+		Clipmap.FallbackReserveLeaves = FMath::Min(Clipmap.FallbackReserveLeaves, Clipmap.MaxLeaves / 8);
 	}
+#endif
+	return true;
+}
+
+bool AVoxelLandWorld::QueueStartupChunk(FVoxelLandWorldState& Candidate, const FVoxelLandChunkKey& Startup)
+{
+	if (Startup.LOD != 0 || !Candidate.Generator->IncludesChunk(Startup)
+		|| !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
+			Startup.Coordinate, Candidate.Generator->GetProfile().VoxelSizeCm, Candidate.Generator->IsM4Unlimited()))
+	{
+		LastInitializationError = TEXT("Startup chunk exceeds the supported coordinate range.");
+		return false;
+	}
+	if (const FVoxelLandError Error = Candidate.Generator->ValidateM4ChunkDemand(Startup))
+	{
+		LastInitializationError = FString::Printf(TEXT("Startup chunk is invalid: %s"), *Error.Message);
+		return false;
+	}
+	FRecord& Record = Candidate.Records.Add(Startup);
+	Record.bExplicit = true;
+	Record.bQueued = true;
+	Candidate.bDemandComplete = false;
+	return true;
+}
+
+bool AVoxelLandWorld::StartTerrainWorkers(FVoxelLandWorldState& Candidate)
+{
 	const int32 Count = FMath::Clamp(WorkerCount, 1, FWorker::MaxWorkers);
 	for (int32 I = 0; I < Count; ++I)
 	{
-		auto Worker = MakeUnique<FWorker>(Candidate->Work);
+		TUniquePtr<FWorker> Worker = MakeUnique<FWorker>(Candidate.Work);
 		FRunnableThread* Thread = nullptr;
 #if WITH_DEV_AUTOMATION_TESTS
 		if (!bFailWorkerStartForTests)
@@ -384,29 +426,70 @@ bool AVoxelLandWorld::TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMod
 			}
 			continue;
 		}
-		Candidate->Workers.Add(MoveTemp(Worker));
-		Candidate->Threads.Add(Thread);
+		Candidate.Workers.Add(MoveTemp(Worker));
+		Candidate.Threads.Add(Thread);
 	}
-	if (Candidate->Threads.IsEmpty())
+	if (Candidate.Threads.IsEmpty())
 	{
 		LastInitializationError = TEXT("Unable to start terrain workers");
 		return false;
 	}
+	return true;
+}
+
+void AVoxelLandWorld::StopCandidateWorkers(FVoxelLandWorldState& Candidate)
+{
+	Candidate.Work->bStop.Store(true);
+	for (int32 Index = 0; Index < Candidate.Threads.Num(); ++Index)
+	{
+		Candidate.Work->Wake->Trigger();
+	}
+	for (FRunnableThread* Thread : Candidate.Threads)
+	{
+		Thread->WaitForCompletion();
+		delete Thread;
+	}
+}
+
+bool AVoxelLandWorld::TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
+	const FVoxelLandChunkKey* Startup, TArray<uint8> M6Identity)
+{
+	check(IsInGameThread());
+	UWorld* World = GetWorld();
+	if (bLifecycleEnded || IsActorBeingDestroyed() || HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) || !World
+		|| World->bIsTearingDown)
+	{
+		return false;
+	}
+	if (!Generator)
+	{
+		LastInitializationError = TEXT("Generator is missing.");
+		return false;
+	}
+	TUniquePtr<FVoxelLandWorldState> Candidate = MakeUnique<FVoxelLandWorldState>();
+	Candidate->Generator = Generator;
+	Candidate->M6Identity = MoveTemp(M6Identity);
+	Candidate->bServer = bDataOnly || GetNetMode() == NM_DedicatedServer;
+	if (!ConfigureClipmap(*Candidate))
+	{
+		return false;
+	}
+	Candidate->RegionDimensions = FIntVector(
+		FMath::Clamp(RegionSize.X, 1, 32), FMath::Clamp(RegionSize.Y, 1, 32), FMath::Clamp(RegionSize.Z, 1, 8));
+	if (Startup && !QueueStartupChunk(*Candidate, *Startup))
+	{
+		return false;
+	}
+	if (!StartTerrainWorkers(*Candidate))
+	{
+		return false;
+	}
 	const uint64 PreviousEpoch = ConfigurationEpoch;
 	Shutdown();
-	if (ConfigurationEpoch != PreviousEpoch + 1 || bLifecycleEnded || IsActorBeingDestroyed()
-		|| !GetWorld() || GetWorld()->bIsTearingDown)
+	if (ConfigurationEpoch != PreviousEpoch + 1 || bLifecycleEnded || IsActorBeingDestroyed() || !GetWorld()
+		|| GetWorld()->bIsTearingDown)
 	{
-		Candidate->Work->bStop.Store(true);
-		for (int32 Index = 0; Index < Candidate->Threads.Num(); ++Index)
-		{
-			Candidate->Work->Wake->Trigger();
-		}
-		for (FRunnableThread* Thread : Candidate->Threads)
-		{
-			Thread->WaitForCompletion();
-			delete Thread;
-		}
+		StopCandidateWorkers(*Candidate);
 		return false;
 	}
 	BindWorldTearDown();
@@ -426,6 +509,9 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 	SetActorTickEnabled(false);
 	M4RejectedCameraDemandCount = 0;
 	M4FirstCameraDemandRejection.Reset();
+	M7ClipmapError.Reset();
+	M7PublishedLeafCount = 0;
+	M7FallbackRefinements = 0;
 	++ConfigurationEpoch;
 	StopDemo();
 	StopPendingInitialization();
@@ -445,6 +531,16 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 				RetiredRegions.Emplace(Region);
 			}
 		}
+		if (Retired->M7Visual)
+		{
+			for (const auto& Pair : Retired->M7Visual->StagedRegions)
+			{
+				if (AVoxelLandRegion* Region = Pair.Value.Get())
+				{
+					RetiredRegions.Emplace(Region);
+				}
+			}
+		}
 	}
 	Regions.Empty();
 	++Retired->Epoch;
@@ -454,6 +550,10 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 		{
 			Pair.Value.Cancel->bCancelled.Store(true);
 		}
+	}
+	if (Retired->M7Visual && Retired->M7Visual->Cancel)
+	{
+		Retired->M7Visual->Cancel->bCancelled.Store(true);
 	}
 	Retired->Work->bStop.Store(true);
 	for (int32 I = 0; I < Retired->Threads.Num(); ++I)
@@ -485,7 +585,7 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 bool AVoxelLandWorld::RequestChunk(const FVoxelLandChunkKey& Key)
 {
 	check(IsInGameThread());
-	if (!State || Key.LOD != 0
+	if (!State || Key.LOD != 0 || !State->Generator->IncludesChunk(Key)
 		|| !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
 			Key.Coordinate, State->Generator->GetProfile().VoxelSizeCm, State->Generator->IsM4Unlimited())
 		|| (State->Records.Num() >= FMath::Clamp(MaxResidentChunks, 1, FWorker::MaxRecords)
@@ -606,6 +706,16 @@ void AVoxelLandWorld::SetRegionHidden(FIntVector Region, bool bRegionHidden)
 			Found->Get()->SetActorHiddenInGame(bRegionHidden);
 		}
 	}
+	if (State->M7Visual)
+	{
+		for (const auto& Pair : State->M7Visual->Regions)
+		{
+			if (Pair.Key.Coordinate == Region && Pair.Value.IsValid())
+			{
+				Pair.Value->SetActorHiddenInGame(bRegionHidden);
+			}
+		}
+	}
 }
 
 void AVoxelLandWorld::SetTerrainMaterial(UMaterialInterface* Material)
@@ -702,8 +812,7 @@ void AVoxelLandWorld::DumpStats() const
 	}
 	UE_LOG(LogTemp, Display,
 		TEXT(
-			"VoxelLand server=%d requested=%d queued=%d outstanding=%d ready=%d regions=%d vertices=%d triangles=%d fieldBytes=%lld meshBytes=%lld cancelled=%llu stale=%llu failed=%llu"
-		),
+			"VoxelLand server=%d requested=%d queued=%d outstanding=%d ready=%d regions=%d vertices=%d triangles=%d fieldBytes=%lld meshBytes=%lld cancelled=%llu stale=%llu failed=%llu"),
 		State->bServer, State->Records.Num(), Queued, State->Active, Ready, Regions.Num(), Vertices, Triangles,
 		FieldBytes, MeshBytes, State->Cancelled, State->Stale, State->Failed);
 }
@@ -737,12 +846,17 @@ void AVoxelLandWorld::UpdateDemand()
 	{
 		return;
 	}
+	if (State->M7Visual)
+	{
+		UpdateM7Demand(GlobalLocation);
+		return;
+	}
 	const double Width = double(State->Generator->GetProfile().VoxelSizeCm) * 32.0;
 	const FVector Position = GlobalLocation / Width;
 	constexpr double CoordinateLimit = double(MAX_int32) - 32.0;
 	if (!FMath::IsFinite(Position.X) || !FMath::IsFinite(Position.Y) || !FMath::IsFinite(Position.Z)
-	    || FMath::Abs(Position.X) > CoordinateLimit || FMath::Abs(Position.Y) > CoordinateLimit
-	    || FMath::Abs(Position.Z) > CoordinateLimit)
+		|| FMath::Abs(Position.X) > CoordinateLimit || FMath::Abs(Position.Y) > CoordinateLimit
+		|| FMath::Abs(Position.Z) > CoordinateLimit)
 	{
 		return;
 	}
@@ -756,7 +870,7 @@ void AVoxelLandWorld::UpdateDemand()
 	};
 	const FIntVector VelocitySector(SectorAxis(Direction.X), SectorAxis(Direction.Y), SectorAxis(Direction.Z));
 	if (State->bDemandComplete && State->bHasCamera && State->CameraChunk == NewChunk && State->LastHorizontal == H
-	    && State->LastVertical == V && State->LastLimit == Limit && State->LastVelocitySector == VelocitySector)
+		&& State->LastVertical == V && State->LastLimit == Limit && State->LastVelocitySector == VelocitySector)
 	{
 		return;
 	}
@@ -777,8 +891,12 @@ void AVoxelLandWorld::UpdateDemand()
 			{
 				FVoxelLandChunkKey Key;
 				Key.Coordinate = NewChunk + FIntVector(X, Y, Z);
+				if (!State->Generator->IncludesChunk(Key))
+				{
+					continue;
+				}
 				if (VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
-					Key.Coordinate, State->Generator->GetProfile().VoxelSizeCm, State->Generator->IsM4Unlimited()))
+						Key.Coordinate, State->Generator->GetProfile().VoxelSizeCm, State->Generator->IsM4Unlimited()))
 				{
 					if (const FVoxelLandError Error = State->Generator->ValidateM4ChunkDemand(Key))
 					{
@@ -823,16 +941,14 @@ void AVoxelLandWorld::UpdateDemand()
 			return DistA < DistB;
 		}
 		const double AheadA = FVector::DotProduct(FVector(DA), Forward),
-		             AheadB = FVector::DotProduct(FVector(DB), Forward);
+					 AheadB = FVector::DotProduct(FVector(DB), Forward);
 		if (AheadA != AheadB)
 		{
 			return AheadA > AheadB;
 		}
-		return A.Coordinate.X != B.Coordinate.X
-			       ? A.Coordinate.X < B.Coordinate.X
-			       : (A.Coordinate.Y != B.Coordinate.Y
-				          ? A.Coordinate.Y < B.Coordinate.Y
-				          : A.Coordinate.Z < B.Coordinate.Z);
+		return A.Coordinate.X != B.Coordinate.X ? A.Coordinate.X < B.Coordinate.X
+												: (A.Coordinate.Y != B.Coordinate.Y ? A.Coordinate.Y < B.Coordinate.Y
+																					: A.Coordinate.Z < B.Coordinate.Z);
 	});
 	int32 ExplicitCount = 0;
 	for (auto& Pair : State->Records)
@@ -875,20 +991,18 @@ void AVoxelLandWorld::UpdateDemand()
 	}
 	Evictions.Sort([NewChunk](const FVoxelLandChunkKey& A, const FVoxelLandChunkKey& B) {
 		const int64 DistA = FMath::Abs(int64(A.Coordinate.X) - NewChunk.X)
-		                    + FMath::Abs(int64(A.Coordinate.Y) - NewChunk.Y)
-		                    + FMath::Abs(int64(A.Coordinate.Z) - NewChunk.Z);
+						  + FMath::Abs(int64(A.Coordinate.Y) - NewChunk.Y)
+						  + FMath::Abs(int64(A.Coordinate.Z) - NewChunk.Z);
 		const int64 DistB = FMath::Abs(int64(B.Coordinate.X) - NewChunk.X)
-		                    + FMath::Abs(int64(B.Coordinate.Y) - NewChunk.Y)
-		                    + FMath::Abs(int64(B.Coordinate.Z) - NewChunk.Z);
+						  + FMath::Abs(int64(B.Coordinate.Y) - NewChunk.Y)
+						  + FMath::Abs(int64(B.Coordinate.Z) - NewChunk.Z);
 		if (DistA != DistB)
 		{
 			return DistA > DistB;
 		}
-		return A.Coordinate.X != B.Coordinate.X
-			       ? A.Coordinate.X > B.Coordinate.X
-			       : (A.Coordinate.Y != B.Coordinate.Y
-				          ? A.Coordinate.Y > B.Coordinate.Y
-				          : A.Coordinate.Z > B.Coordinate.Z);
+		return A.Coordinate.X != B.Coordinate.X ? A.Coordinate.X > B.Coordinate.X
+												: (A.Coordinate.Y != B.Coordinate.Y ? A.Coordinate.Y > B.Coordinate.Y
+																					: A.Coordinate.Z > B.Coordinate.Z);
 	});
 	for (const auto& Key : Evictions)
 	{
@@ -935,9 +1049,14 @@ void AVoxelLandWorld::PumpCompletions()
 	{
 		++Published;
 		--State->Active;
+		if (Done.Job.M7Visual)
+		{
+			AcceptM7Completion(Done);
+			continue;
+		}
 		FRecord* Record = State->Records.Find(Done.Job.Key);
 		if (!VoxelLandPublication::IsCurrent(Record != nullptr, Done.Job.Epoch, State->Epoch, Done.Job.Ticket,
-			Record ? Record->Ticket : 0, Done.Job.Generator == State->Generator, true))
+				Record ? Record->Ticket : 0, Done.Job.Generator == State->Generator, true))
 		{
 			++State->Stale;
 			continue;
@@ -953,9 +1072,8 @@ void AVoxelLandWorld::PumpCompletions()
 		{
 			Record->bFailed = true;
 			Record->Error = Done.Error.Message.IsEmpty()
-				                ? FString::Printf(TEXT("Chunk generation failed (error code %d)"),
-					                int32(Done.Error.Code))
-				                : Done.Error.Message.Left(1024);
+							  ? FString::Printf(TEXT("Chunk generation failed (error code %d)"), int32(Done.Error.Code))
+							  : Done.Error.Message.Left(1024);
 			++State->Failed;
 			UE_LOG(LogTemp, Error, TEXT("VoxelLand chunk (%d,%d,%d): %s"), Done.Job.Key.Coordinate.X,
 				Done.Job.Key.Coordinate.Y, Done.Job.Key.Coordinate.Z, *Done.Error.Message);
@@ -990,7 +1108,7 @@ void AVoxelLandWorld::PumpCompletions()
 		}
 		const FIntVector C = Done.Job.Key.Coordinate;
 		if (!Region->Publish(C, VoxelLandMeshCoordinates::RenderOrigin(C, State->Generator->GetProfile().VoxelSizeCm),
-			Done.Mesh, TerrainMaterial))
+				Done.Mesh, TerrainMaterial))
 		{
 			Record->Data.Reset();
 			Record->bFailed = true;
@@ -1032,18 +1150,18 @@ void AVoxelLandWorld::Dispatch()
 			}
 			const FIntVector C = Pair.Key.Coordinate;
 			const int64 DX = int64(C.X) - State->CameraChunk.X, DY = int64(C.Y) - State->CameraChunk.Y,
-			            DZ = int64(C.Z) - State->CameraChunk.Z;
+						DZ = int64(C.Z) - State->CameraChunk.Z;
 			// Clamp to avoid overflow for explicit far-away requests.
 			const int64 Distance = FMath::Min<int64>(FMath::Abs(DX), 1000000)
-			                       + FMath::Min<int64>(FMath::Abs(DY), 1000000)
-			                       + FMath::Min<int64>(FMath::Abs(DZ), 1000000);
+								 + FMath::Min<int64>(FMath::Abs(DY), 1000000)
+								 + FMath::Min<int64>(FMath::Abs(DZ), 1000000);
 			const double Ahead = DX * Forward.X + DY * Forward.Y + DZ * Forward.Z;
 			const FIntVector B = BestKey.Coordinate;
 			if (!Best || Distance < BestDistance
-			    || (Distance == BestDistance
-			        && (Ahead > BestAhead
-			            || (Ahead == BestAhead
-			                && (C.X < B.X || (C.X == B.X && (C.Y < B.Y || (C.Y == B.Y && C.Z < B.Z))))))))
+				|| (Distance == BestDistance
+					&& (Ahead > BestAhead
+						|| (Ahead == BestAhead
+							&& (C.X < B.X || (C.X == B.X && (C.Y < B.Y || (C.Y == B.Y && C.Z < B.Z))))))))
 			{
 				Best = &R;
 				BestKey = Pair.Key;
@@ -1053,6 +1171,7 @@ void AVoxelLandWorld::Dispatch()
 		}
 		if (!Best)
 		{
+			DispatchM7Revision();
 			break;
 		}
 		FJob Job;
@@ -1060,7 +1179,7 @@ void AVoxelLandWorld::Dispatch()
 		Job.Generator = State->Generator;
 		Job.Epoch = State->Epoch;
 		Job.Ticket = ++State->NextTicket;
-		Job.bRender = !State->bServer;
+		Job.bRender = !State->bServer && !State->M7Visual;
 		Job.Cancel = MakeShared<FCancel, ESPMode::ThreadSafe>();
 #if WITH_DEV_AUTOMATION_TESTS
 		Job.Barrier = MoveTemp(State->NextBarrier);
@@ -1117,6 +1236,10 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 		return;
 	}
 	UpdateDemand();
+	if (!State)
+	{
+		return;
+	}
 	TArray<FVoxelLandChunkKey> Retire;
 	int32 Queued = 0, Ready = 0, Visible = 0, Vertices = 0, Triangles = 0;
 	int64 FieldBytes = 0, MeshBytes = 0;
@@ -1134,8 +1257,8 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 		Vertices += R.Vertices;
 		Triangles += R.Triangles;
 		if (R.MeshBytes > 0
-		    && !State->HiddenRegions.Contains(
-			    VoxelLandCoordinates::RegionOf(Pair.Key.Coordinate, State->RegionDimensions)))
+			&& !State->HiddenRegions.Contains(
+				VoxelLandCoordinates::RegionOf(Pair.Key.Coordinate, State->RegionDimensions)))
 		{
 			++Visible;
 		}
@@ -1145,7 +1268,7 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 		}
 		const FIntVector C = Pair.Key.Coordinate, Camera = State->CameraChunk;
 		const bool bRetain = !State->bServer && State->bHasCamera && FMath::Abs(int64(C.X) - Camera.X) <= H
-		                     && FMath::Abs(int64(C.Y) - Camera.Y) <= H && FMath::Abs(int64(C.Z) - Camera.Z) <= V;
+						  && FMath::Abs(int64(C.Y) - Camera.Y) <= H && FMath::Abs(int64(C.Z) - Camera.Z) <= V;
 		if (!bRetain)
 		{
 			Retire.Add(Pair.Key);
@@ -1156,6 +1279,11 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 		RetireChunk(Key);
 	}
 	PumpCompletions();
+	AdvanceM7Publication();
+	if (!State)
+	{
+		return;
+	}
 	Dispatch();
 	// Counters report the latest ticked VoxelLand world; GPU allocations and deferred
 	// releases require Unreal's renderer/RHI memory tools.
@@ -1185,7 +1313,7 @@ void AVoxelLandWorld::StartDemo()
 	check(IsInGameThread());
 	UWorld* World = GetWorld();
 	if (bLifecycleEnded || IsActorBeingDestroyed() || HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) || !World
-	    || World->bIsTearingDown || !HasActorBegunPlay())
+		|| World->bIsTearingDown || !HasActorBegunPlay())
 	{
 		return;
 	}
@@ -1221,15 +1349,13 @@ void AVoxelLandWorld::StartDemo()
 			return I;
 		};
 		Draft.Instructions = {Op(EVoxelLandOpcode::LoadX, 0), Op(EVoxelLandOpcode::LoadY, 1),
-		                      Op(EVoxelLandOpcode::LoadZ, 2), Op(EVoxelLandOpcode::Fbm2, 3, 0, 1, 2, 0),
-		                      Op(EVoxelLandOpcode::LoadConstant, 4, 0, 0, 0, 4),
-		                      Op(EVoxelLandOpcode::Multiply, 3, 3, 4),
-		                      Op(EVoxelLandOpcode::Subtract, 3, 2, 3), Op(EVoxelLandOpcode::Fbm3, 5, 0, 1, 2, 1),
-		                      Op(EVoxelLandOpcode::Abs, 5, 5), Op(EVoxelLandOpcode::LoadConstant, 6, 0, 0, 0, 6),
-		                      Op(EVoxelLandOpcode::Multiply, 5, 5, 6),
-		                      Op(EVoxelLandOpcode::LoadConstant, 7, 0, 0, 0, 7),
-		                      Op(EVoxelLandOpcode::Subtract, 5, 7, 5), Op(EVoxelLandOpcode::Max, 8, 3, 5),
-		                      Op(EVoxelLandOpcode::StoreDensity, 0, 8)};
+			Op(EVoxelLandOpcode::LoadZ, 2), Op(EVoxelLandOpcode::Fbm2, 3, 0, 1, 2, 0),
+			Op(EVoxelLandOpcode::LoadConstant, 4, 0, 0, 0, 4), Op(EVoxelLandOpcode::Multiply, 3, 3, 4),
+			Op(EVoxelLandOpcode::Subtract, 3, 2, 3), Op(EVoxelLandOpcode::Fbm3, 5, 0, 1, 2, 1),
+			Op(EVoxelLandOpcode::Abs, 5, 5), Op(EVoxelLandOpcode::LoadConstant, 6, 0, 0, 0, 6),
+			Op(EVoxelLandOpcode::Multiply, 5, 5, 6), Op(EVoxelLandOpcode::LoadConstant, 7, 0, 0, 0, 7),
+			Op(EVoxelLandOpcode::Subtract, 5, 7, 5), Op(EVoxelLandOpcode::Max, 8, 3, 5),
+			Op(EVoxelLandOpcode::StoreDensity, 0, 8)};
 		TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
 		FVoxelLandError Error = FVoxelLandProgram::Validate(Draft, Program);
 		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;

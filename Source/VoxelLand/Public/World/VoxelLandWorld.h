@@ -2,14 +2,13 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "Async/Future.h"
-#include "Data/Structs/VoxelLandChunkData.h"
+#include "Data/Field/Chunks/VoxelLandChunkData.h"
 #include "VoxelLandWorld.generated.h"
 
 class FVoxelLandGenerator;
-class UVoxelLandWorldSettings;
-class UVoxelLandWorldDefinition;
-class UVoxelLandM4WorldConfig;
-class UVoxelLandM6WorldConfig;
+class UVoxelLandWorldConfig;
+class UVoxelLandWorldSource;
+class UVoxelLandWorldConfig;
 class UPrimitiveComponent;
 class FVoxelLandInitializationJob;
 class FVoxelLandDemoJob;
@@ -22,6 +21,10 @@ struct FVoxelLandM4SavedWorld;
 struct FVoxelLandWorldState;
 struct FVoxelLandTestBarrier;
 struct FVoxelLandReloadTestBarrier;
+namespace VoxelLandWorldPrivate
+{
+struct FCompletion;
+}
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FVoxelLandInitializationFinished, bool, bSuccess);
 
@@ -32,10 +35,11 @@ class VOXELLAND_API AVoxelLandRegion : public AActor
 public:
 	AVoxelLandRegion();
 	bool Publish(const FIntVector& Key, const FVector& Origin,
-		TSharedPtr<const struct FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material);
+		TSharedPtr<const struct FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material,
+		bool bCurtain = false);
 	void Remove(const FIntVector& Key);
 	void SetTerrainMaterial(UMaterialInterface* Material);
-	bool IsEmpty() const { return Components.IsEmpty(); }
+	bool IsEmpty() const { return Components.IsEmpty() && CurtainComponents.IsEmpty(); }
 	bool IsChunkEffectivelyVisible(const FIntVector& Key) const;
 
 private:
@@ -43,6 +47,8 @@ private:
 	TObjectPtr<USceneComponent> Root;
 	UPROPERTY()
 	TMap<FIntVector, TObjectPtr<UPrimitiveComponent>> Components;
+	UPROPERTY()
+	TMap<FIntVector, TObjectPtr<UPrimitiveComponent>> CurtainComponents;
 };
 
 UCLASS(BlueprintType)
@@ -53,9 +59,14 @@ public:
 	AVoxelLandWorld();
 	AVoxelLandWorld(FVTableHelper& Helper);
 	virtual ~AVoxelLandWorld() override;
-	virtual void BeginPlay() override;
+
 	virtual void Tick(float DeltaSeconds) override;
+
+protected:
+	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+public:
 	virtual void Destroyed() override;
 	virtual void BeginDestroy() override;
 	// Generator snapshots must have been created on a worker thread. Replacing one invalidates prior jobs.
@@ -63,20 +74,13 @@ public:
 	void Initialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator);
 	// Copies settings on the game thread and initializes asynchronously. No work starts in BeginPlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
-	bool InitializeFromSettings(UVoxelLandWorldSettings* Settings);
+	bool InitializeFromConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk);
 	// Initializes cave-disabled finite definitions asynchronously. The initial
 	// chunk is selected near the control-grid center and its demand bubble must fit.
 	// Enabled caves and other definitions remain rejected pending preparation.
-	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
-	bool InitializeFromWorldDefinition(UVoxelLandWorldDefinition* Definition);
-	// Explicit M4 startup. The entire requested startup radius must fit the selected mode.
-	// Admission reserves a conservative 128 MiB estimate per retained grid under
-	// voxel.M4.PrepassBudgetMiB; actual allocator/backend usage is not measured.
-	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
-	bool InitializeM4FromSettings(UVoxelLandM4WorldConfig* Settings, FIntVector StartupChunk);
-	// Explicit generation-time overlay. The complete startup footprint is validated asynchronously.
-	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
-	bool InitializeM6FromSettings(UVoxelLandM6WorldConfig* Settings, FIntVector StartupChunk);
+#if WITH_DEV_AUTOMATION_TESTS
+	bool InitializeFiniteSourceForTests(UVoxelLandWorldSource* Definition);
+#endif
 	// Game-thread copy of the published authored M6 identity. False means no active overlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
 	bool GetM6WorldIdentity(TArray<uint8>& OutIdentity) const;
@@ -128,21 +132,47 @@ public:
 	int32 GetDemandedChunkCount() const;
 	bool IsChunkDemanded(FIntVector Coordinate) const;
 	bool HasWorldStateForTests() const { return State.IsValid(); }
-	bool TryInitializeWithStartupForTests(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
-		const FVoxelLandChunkKey& Startup) { return TryInitialize(MoveTemp(Generator), &Startup); }
+	bool TryInitializeWithStartupForTests(
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator, const FVoxelLandChunkKey& Startup)
+	{
+		return TryInitialize(MoveTemp(Generator), &Startup);
+	}
 	bool IsExplicitChunkForTests(const FVoxelLandChunkKey& Key) const;
+	uint64 GetM7PublishedTicketForTests() const;
+	bool IsM7ReplacementPendingForTests() const;
+	void CopyM7PublishedKeysForTests(TArray<FVoxelLandChunkKey>& Out) const;
 	void SetFailWorkerStartForTests(bool bFail) { bFailWorkerStartForTests = bFail; }
 	void SetPresentationHookForTests(TFunction<void()>&& Hook) { PresentationHookForTests = MoveTemp(Hook); }
 	void SetShutdownHookForTests(TFunction<void()>&& Hook) { ShutdownHookForTests = MoveTemp(Hook); }
 #if WITH_EDITOR
-    void SetInitReloadBarrierForTests(TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> Barrier) { InitReloadBarrierForTests = MoveTemp(Barrier); }
-    void OnInitObjectsReplacedForTests(const TMap<UObject*, UObject*>& Map) { HandleInitObjectsReplaced(Map); }
+	void SetInitReloadBarrierForTests(TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> Barrier)
+	{
+		InitReloadBarrierForTests = MoveTemp(Barrier);
+	}
+	void OnInitObjectsReplacedForTests(const TMap<UObject*, UObject*>& Map) { HandleInitObjectsReplaced(Map); }
 #endif
 #endif
 
 	// Optional data-only mode for a headless consumer or automation; dedicated servers always use it.
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|Streaming")
 	bool bDataOnly = false;
+	// Captured on successful initialization. Data-only worlds ignore visual settings.
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Clipmap")
+	bool bEnableM7Clipmap = false;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Clipmap", meta = (ClampMin = "0", ClampMax = "5"))
+	uint8 M7MaxLOD = 5;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Clipmap", meta = (ClampMin = "1"))
+	double M7HorizontalRadiusCm = 300000.0;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Clipmap", meta = (ClampMin = "1"))
+	double M7VerticalRadiusCm = 12800.0;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Clipmap", meta = (ClampMin = "8", ClampMax = "1024"))
+	int32 M7MaxLeaves = 512;
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Clipmap")
+	FString M7ClipmapError;
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Clipmap")
+	int32 M7PublishedLeafCount = 0;
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Clipmap")
+	int32 M7FallbackRefinements = 0;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|Demo")
 	int32 Seed = 1234;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|Demo", meta = (ClampMin = "1"))
@@ -162,10 +192,20 @@ public:
 	TObjectPtr<UMaterialInterface> TerrainMaterial;
 
 private:
-	bool InitializeAuthoredM4(UVoxelLandM4WorldConfig* Settings, FIntVector StartupChunk, UVoxelLandM6WorldConfig* M6);
+	bool InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
+	bool InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
 	bool TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
 		const FVoxelLandChunkKey* Startup = nullptr, TArray<uint8> M6Identity = {});
+	bool ConfigureClipmap(FVoxelLandWorldState& Candidate);
+	bool QueueStartupChunk(FVoxelLandWorldState& Candidate, const FVoxelLandChunkKey& Startup);
+	bool StartTerrainWorkers(FVoxelLandWorldState& Candidate);
+	static void StopCandidateWorkers(FVoxelLandWorldState& Candidate);
 	void UpdateDemand();
+	void UpdateM7Demand(const FVector& LogicalView);
+	void DispatchM7Revision();
+	void AcceptM7Completion(const VoxelLandWorldPrivate::FCompletion& Done);
+	void AdvanceM7Publication();
+	void DiscardM7Staging();
 	void RetireChunk(const FVoxelLandChunkKey& Key);
 	void PumpCompletions();
 	void Dispatch();
@@ -175,14 +215,14 @@ private:
 	void ShutdownInternal(bool bDestroyRegionActors);
 	void StopPendingInitialization();
 #if WITH_EDITOR
-    void HandleInitPackageReload(EPackageReloadPhase Phase, FPackageReloadedEvent* Event);
-    void HandleInitObjectsReplaced(const TMap<UObject*, UObject*>& Map);
-    void UnbindInitReloadHandlers();
+	void HandleInitPackageReload(EPackageReloadPhase Phase, FPackageReloadedEvent* Event);
+	void HandleInitObjectsReplaced(const TMap<UObject*, UObject*>& Map);
+	void UnbindInitReloadHandlers();
 #if WITH_DEV_AUTOMATION_TESTS
-    TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> InitReloadBarrierForTests;
+	TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> InitReloadBarrierForTests;
 #endif
-    FDelegateHandle InitPackageReloadHandle;
-    FDelegateHandle InitObjectsReplacedHandle;
+	FDelegateHandle InitPackageReloadHandle;
+	FDelegateHandle InitObjectsReplacedHandle;
 #endif
 	void PollInitialization();
 	void StopDemo();

@@ -3,15 +3,15 @@
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "Data/Structs/VoxelLandM4ControlConfig.h"
-#include "Data/Enums/VoxelLandM4UnlimitedBackend.h"
 #include "Data/Structs/VoxelLandM4HeightDetailConfig.h"
+#include "Data/Structs/VoxelLandM5CaveSettings.h"
 #include "VoxelLandM4WorldConfig.generated.h"
 
 class UVoxelLandMaterialSetup;
 struct FVoxelLandM4WorldSnapshot;
+struct FVoxelLandM5WorldSnapshot;
 
-// M4 authoring configuration. It is separate from M3 world settings so
-// old assets and their serialized program identity remain unchanged.
+// M4 authoring configuration.
 UCLASS(BlueprintType)
 class VOXELLANDDATA_API UVoxelLandM4WorldConfig : public UDataAsset
 {
@@ -32,6 +32,17 @@ public:
 	// evaluation, cooked program validation and prepass execution are separate.
 	bool ValidateSettings(FString& OutError) const;
 	bool CaptureSnapshot(FVoxelLandM4WorldSnapshot& OutSnapshot, FString& OutError) const;
+	// Game-thread capture of an enabled M5 stage and its M4 base. This only
+	// snapshots authoring data: the caller must independently validate the M5
+	// descriptor, programs, providers and generated plan before publication.
+	// Failure leaves OutSnapshot unchanged.
+	bool CaptureM5Snapshot(FVoxelLandM5WorldSnapshot& OutSnapshot, FString& OutError) const;
+	// Checks captured settings only; the caller must still verify graph contents,
+	// graph identity and provider lifetime before publishing a result.
+	bool MatchesM5Snapshot(const FVoxelLandM5WorldSnapshot& Snapshot) const;
+#if WITH_EDITOR
+	bool MatchesM5PreviewSnapshot(const FVoxelLandM5WorldSnapshot& Snapshot) const;
+#endif
 	// Checks density-affecting authored values, not the material, graph identity,
 	// or graph contents. Caller must verify graph inputs and refresh the current
 	// material separately on the game thread before publishing.
@@ -43,7 +54,10 @@ public:
 #endif
 
 private:
-	bool MatchesSnapshotInternal(const FVoxelLandM4WorldSnapshot& Snapshot, bool bCompareBakedCurves) const;
+	bool CaptureSnapshotInternal(FVoxelLandM4WorldSnapshot& OutSnapshot, FString& OutError, bool bAllowM5) const;
+	bool MatchesSnapshotInternal(
+		const FVoxelLandM4WorldSnapshot& Snapshot, bool bCompareBakedCurves, bool bAllowM5) const;
+	bool MatchesM5SnapshotInternal(const FVoxelLandM5WorldSnapshot& Snapshot, bool bCompareBakedCurves) const;
 
 public:
 	// Replaces all three baked curves atomically after validation.
@@ -77,12 +91,13 @@ public:
 	float SmoothStrength = 0.5f;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|M4|Height Detail")
 	FVoxelLandM4HeightDetailConfig HeightDetail;
+	// Persist the disabled configuration without exposing unfinished controls.
+	// M4-only paths reject enabled stages until M5 initialization exists.
+	UPROPERTY()
+	FVoxelLandM5CaveSettings Caves;
 	// Unlimited mode evaluates controls per chunk and requires global erosion off.
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|M4|Domain")
 	bool bUnlimited = false;
-	// Fixed lattice v2 uses a distinct terrain appearance and restricted graphs.
-	UPROPERTY(EditAnywhere, Category = "VoxelLand|M4|Domain")
-	EVoxelLandM4UnlimitedBackend UnlimitedBackend = EVoxelLandM4UnlimitedBackend::LegacyFloat;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|M4|Domain")
 	int64 OriginXCm = -819200;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|M4|Domain")

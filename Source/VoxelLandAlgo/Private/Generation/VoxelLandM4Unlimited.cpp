@@ -1,51 +1,88 @@
 #include "Generation/VoxelLandM4Unlimited.h"
 
+#include "Data/Structs/VoxelLandM4LatticeGeometry.h"
+#include "Data/Structs/VoxelLandMeshData.h"
 #include "Generation/VoxelLandGenerator.h"
 #include "Generation/VoxelLandM4Control.h"
-#include "Generation/VoxelLandM4ControlGrid.h"
 #include "Generation/VoxelLandM4FixedLattice.h"
 #include "Generation/VoxelLandM4HeightGrid.h"
 #include "Generation/VoxelLandM4HeightPrepass.h"
 
 namespace VoxelLandM4Unlimited
 {
-namespace
+class FVoxelLandM4UnlimitedInternals final
 {
-FVoxelLandError M4UnlimitedError(EVoxelLandErrorCode Code, const TCHAR* Message)
-{
-	FVoxelLandError Error;
-	Error.Code = Code;
-	Error.Message = Message;
-	return Error;
-}
-}
+public:
+	static FVoxelLandError M4UnlimitedError(EVoxelLandErrorCode Code, const TCHAR* Message)
+	{
+		FVoxelLandError Error;
+		Error.Code = Code;
+		Error.Message = Message;
+		return Error;
+	}
+};
 
-static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& FinalSettings,
-	const FVoxelLandM4OverhangConfig& Overhang, bool bNormalizeSlope, int32 BaseQ8,
-	const FVoxelLandGenerator& ContinentalGenerator, FVoxelLandWorkerContext* ContinentalWorker,
-	const FVoxelLandM4CurveLut& ContinentalCurve, const FVoxelLandGenerator& MountainGenerator,
-	FVoxelLandWorkerContext* MountainWorker, const FVoxelLandM4CurveLut& MountainCurve,
-	const FVoxelLandGenerator& PeaksGenerator, FVoxelLandWorkerContext* PeaksWorker,
-	const FVoxelLandM4CurveLut& PeaksCurve, const FVoxelLandChunkKey& Key,
-	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled,
-	TOptional<FVoxelLandM4SmoothSettings> SmoothOverride, const FVoxelLandM4HeightDetailConfig& HeightDetail,
-	bool bFixedLattice)
+FVoxelLandError ValidateChunkDemand(const FVoxelLandChunkKey& Key, float VoxelSizeCm)
 {
 	if (Key.LOD != 0)
 	{
-		return M4UnlimitedError(
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
 			EVoxelLandErrorCode::UnsupportedLod, TEXT("M4 local control terrain supports only LOD 0"));
 	}
-	const double VoxelSize = double(FinalSettings.Profile.VoxelSizeCm);
-	if (!FMath::IsFinite(VoxelSize) || VoxelSize < 1.0 || VoxelSize > 134217.0
-	    || FMath::FloorToDouble(VoxelSize) != VoxelSize || !FinalSettings.Program)
+	constexpr double MaxVoxelSizeCm = 134217.0;
+	const double VoxelSize = static_cast<double>(VoxelSizeCm);
+	if (!FMath::IsFinite(VoxelSize) || VoxelSize < 1.0 || VoxelSize > MaxVoxelSizeCm
+		|| FMath::FloorToDouble(VoxelSize) != VoxelSize)
 	{
-		return M4UnlimitedError(
-			EVoxelLandErrorCode::InvalidParameter, TEXT("Invalid M4 local voxel size or final program"));
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			EVoxelLandErrorCode::InvalidParameter, TEXT("Invalid M4 local voxel size"));
+	}
+	if (!VoxelLandMeshCoordinates::IsUnlimitedM4KeyInPrecisionRange(Key.Coordinate, VoxelSizeCm))
+	{
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(EVoxelLandErrorCode::NonFiniteCoordinate,
+			TEXT("M4 local terrain exceeds the CPU meshing coordinate envelope"));
+	}
+
+	constexpr int32 FilterHalo = 1;
+	constexpr int32 StoredPadding = 1;
+	constexpr int64 MaxHeightCm = 2000000;
+	constexpr int32 Padding = StoredPadding + FilterHalo;
+	const int64 BaseZ = static_cast<int64>(Key.Coordinate.Z) * FVoxelLandChunkData::Cells;
+	const int64 SizeCm = static_cast<int64>(VoxelSize);
+	const int64 MinZ = (BaseZ - Padding) * SizeCm;
+	const int64 MaxZ = (BaseZ + FVoxelLandChunkData::Cells + Padding) * SizeCm;
+	if (MinZ < -MaxHeightCm || MaxZ > MaxHeightCm)
+	{
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			EVoxelLandErrorCode::NonFiniteCoordinate, TEXT("M4 local terrain Z exceeds the fixed-point range"));
+	}
+	return {};
+}
+
+FVoxelLandError GenerateChunk(const FVoxelLandGeneratorSettings& FinalSettings,
+	const FVoxelLandM4UnlimitedConfig& Config, const FVoxelLandChunkKey& Key,
+	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled)
+{
+	const float VoxelSize = FinalSettings.Profile.VoxelSizeCm;
+	if (const FVoxelLandError Error = ValidateChunkDemand(Key, VoxelSize))
+	{
+		return Error;
+	}
+	if (!FinalSettings.Program)
+	{
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			EVoxelLandErrorCode::InvalidParameter, TEXT("M4 local terrain requires a final program"));
 	}
 	if (IsCancelled())
 	{
-		return M4UnlimitedError(EVoxelLandErrorCode::Cancelled, TEXT("M4 local terrain cancelled"));
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			EVoxelLandErrorCode::Cancelled, TEXT("M4 local terrain cancelled"));
+	}
+	if (!Config.ContinentalGenerator || !Config.MountainGenerator || !Config.PeaksGenerator || !Config.ContinentalCurve
+	    || !Config.MountainCurve || !Config.PeaksCurve)
+	{
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(EVoxelLandErrorCode::InvalidParameter,
+			TEXT("M4 local terrain requires all three control generators and curves"));
 	}
 	// Always cover the largest supported footprint: stored [-1,33], plus a
 	// one-cell Smooth Density halo and one-voxel height-gradient stencil.
@@ -53,10 +90,12 @@ static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& 
 	constexpr int32 Cells = 38;
 	const int64 SizeCm = int64(VoxelSize);
 	int64 OriginX = 0, OriginY = 0;
-	if (!VoxelLandM4Control::LatticePositionCm(int64(Key.Coordinate.X) * 32 + Start, SizeCm, OriginX)
-	    || !VoxelLandM4Control::LatticePositionCm(int64(Key.Coordinate.Y) * 32 + Start, SizeCm, OriginY))
+	if (!VoxelLandM4Control::LatticePositionCm(
+			int64(Key.Coordinate.X) * FVoxelLandChunkData::Cells + Start, SizeCm, OriginX)
+		|| !VoxelLandM4Control::LatticePositionCm(
+			int64(Key.Coordinate.Y) * FVoxelLandChunkData::Cells + Start, SizeCm, OriginY))
 	{
-		return M4UnlimitedError(
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
 			EVoxelLandErrorCode::NonFiniteCoordinate, TEXT("M4 local terrain coordinate overflows"));
 	}
 	FVoxelLandM4DomainSettings Region;
@@ -66,22 +105,15 @@ static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& 
 	Region.CellsX = Cells;
 	Region.CellsY = Cells;
 	Region.GridSpacingCm = SizeCm;
+	const FVoxelLandM4LatticeGeometry Geometry{OriginX, OriginY, SizeCm, Cells, Cells};
 	TArray<uint16> Continental, Mountain, Peaks;
-	const FVoxelLandGenerator* Generators[] = {&ContinentalGenerator, &MountainGenerator, &PeaksGenerator};
-	FVoxelLandWorkerContext* Workers[] = {ContinentalWorker, MountainWorker, PeaksWorker};
+	const FVoxelLandGenerator* Generators[] = {
+		Config.ContinentalGenerator.Get(), Config.MountainGenerator.Get(), Config.PeaksGenerator.Get()};
 	TArray<uint16>* Outputs[] = {&Continental, &Mountain, &Peaks};
-	for (int32 Index = 0; Index < 3; ++Index)
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Generators); ++Index)
 	{
-		if (!bFixedLattice && !Workers[Index])
-		{
-			return M4UnlimitedError(EVoxelLandErrorCode::InvalidContext, TEXT("M4 local control worker missing"));
-		}
-		const FVoxelLandError Error = bFixedLattice
-			                              ? VoxelLandM4FixedLattice::Evaluate(*Generators[Index], OriginX, OriginY,
-				                              SizeCm, Cells, Cells, *Outputs[Index], IsCancelled)
-			                              : VoxelLandM4ControlGrid::Evaluate(*Generators[Index], *Workers[Index],
-				                              OriginX,
-				                              OriginY, SizeCm, Cells, Cells, *Outputs[Index], IsCancelled);
+		const FVoxelLandError Error =
+			VoxelLandM4FixedLattice::Evaluate(*Generators[Index], Geometry, *Outputs[Index], IsCancelled);
 		if (Error)
 		{
 			return Error;
@@ -89,8 +121,9 @@ static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& 
 	}
 
 	TArray<int32> Heights;
-	if (const FVoxelLandError Error = VoxelLandM4HeightPrepass::BuildBaseHeights(Region, Continental, ContinentalCurve,
-		Mountain, MountainCurve, Peaks, PeaksCurve, BaseQ8, Heights, IsCancelled))
+	if (const FVoxelLandError Error =
+		VoxelLandM4HeightPrepass::BuildBaseHeights(Region, Continental, *Config.ContinentalCurve, Mountain,
+			*Config.MountainCurve, Peaks, *Config.PeaksCurve, Config.BaseQ8, Heights, IsCancelled))
 	{
 		return Error;
 	}
@@ -100,20 +133,21 @@ static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& 
 		bCancelled |= IsCancelled();
 		return bCancelled;
 	};
-	if (!FVoxelLandM4HeightGrid::Create(OriginX, OriginY, Cells, Cells, SizeCm, Heights, Grid, GridCancelled))
+	if (!FVoxelLandM4HeightGrid::Create(Geometry, Heights, Grid, GridCancelled))
 	{
-		return M4UnlimitedError(bCancelled ? EVoxelLandErrorCode::Cancelled : EVoxelLandErrorCode::InvalidParameter,
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			bCancelled ? EVoxelLandErrorCode::Cancelled : EVoxelLandErrorCode::InvalidParameter,
 			bCancelled ? TEXT("M4 local terrain cancelled") : TEXT("Invalid M4 local height grid"));
 	}
 	TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;
 	FVoxelLandGeneratorSettings ShapingSettings = FinalSettings;
-	ShapingSettings.bM4FixedLatticeShaping = bFixedLattice;
+	ShapingSettings.bM4FixedLatticeShaping = true;
 	const FVoxelLandError CreateError =
-		SmoothOverride.IsSet()
-			? FVoxelLandGenerator::CreateM4HeightField(ShapingSettings, Grid, bNormalizeSlope,
-				Overhang, SmoothOverride.GetValue(), HeightDetail, Generator)
+		Config.SmoothOverride.IsSet()
+			? FVoxelLandGenerator::CreateM4HeightField(ShapingSettings, Grid, Config.bNormalizeSlope, Config.Overhang,
+				Config.SmoothOverride.GetValue(), Config.HeightDetail, Generator)
 			: FVoxelLandGenerator::CreateM4HeightField(
-				ShapingSettings, Grid, bNormalizeSlope, Overhang, HeightDetail, Generator);
+				ShapingSettings, Grid, Config.bNormalizeSlope, Config.Overhang, Config.HeightDetail, Generator);
 	if (CreateError)
 	{
 		return CreateError;
@@ -130,37 +164,10 @@ static FVoxelLandError GenerateChunkInternal(const FVoxelLandGeneratorSettings& 
 	}
 	if (IsCancelled())
 	{
-		return M4UnlimitedError(EVoxelLandErrorCode::Cancelled, TEXT("M4 local terrain cancelled"));
+		return FVoxelLandM4UnlimitedInternals::M4UnlimitedError(
+			EVoxelLandErrorCode::Cancelled, TEXT("M4 local terrain cancelled"));
 	}
 	OutChunk = MoveTemp(Chunk);
 	return {};
-}
-
-FVoxelLandError GenerateChunk(const FVoxelLandGeneratorSettings& FinalSettings,
-	const FVoxelLandM4OverhangConfig& Overhang, bool bNormalizeSlope, int32 BaseQ8,
-	const FVoxelLandGenerator& ContinentalGenerator, FVoxelLandWorkerContext& ContinentalWorker,
-	const FVoxelLandM4CurveLut& ContinentalCurve, const FVoxelLandGenerator& MountainGenerator,
-	FVoxelLandWorkerContext& MountainWorker, const FVoxelLandM4CurveLut& MountainCurve,
-	const FVoxelLandGenerator& PeaksGenerator, FVoxelLandWorkerContext& PeaksWorker,
-	const FVoxelLandM4CurveLut& PeaksCurve, const FVoxelLandChunkKey& Key,
-	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled,
-	TOptional<FVoxelLandM4SmoothSettings> SmoothOverride, const FVoxelLandM4HeightDetailConfig& HeightDetail)
-{
-	return GenerateChunkInternal(FinalSettings, Overhang, bNormalizeSlope, BaseQ8, ContinentalGenerator,
-		&ContinentalWorker, ContinentalCurve, MountainGenerator, &MountainWorker, MountainCurve, PeaksGenerator,
-		&PeaksWorker, PeaksCurve, Key, OutChunk, IsCancelled, SmoothOverride, HeightDetail, false);
-}
-
-FVoxelLandError GenerateFixedChunk(const FVoxelLandGeneratorSettings& FinalSettings,
-	const FVoxelLandM4OverhangConfig& Overhang, bool bNormalizeSlope, int32 BaseQ8,
-	const FVoxelLandGenerator& ContinentalGenerator, const FVoxelLandM4CurveLut& ContinentalCurve,
-	const FVoxelLandGenerator& MountainGenerator, const FVoxelLandM4CurveLut& MountainCurve,
-	const FVoxelLandGenerator& PeaksGenerator, const FVoxelLandM4CurveLut& PeaksCurve, const FVoxelLandChunkKey& Key,
-	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled,
-	TOptional<FVoxelLandM4SmoothSettings> SmoothOverride, const FVoxelLandM4HeightDetailConfig& HeightDetail)
-{
-	return GenerateChunkInternal(FinalSettings, Overhang, bNormalizeSlope, BaseQ8, ContinentalGenerator, nullptr,
-		ContinentalCurve, MountainGenerator, nullptr, MountainCurve, PeaksGenerator, nullptr, PeaksCurve, Key, OutChunk,
-		IsCancelled, SmoothOverride, HeightDetail, true);
 }
 }

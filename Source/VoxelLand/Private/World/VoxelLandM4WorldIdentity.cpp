@@ -1,4 +1,5 @@
 #include "World/VoxelLandM4WorldIdentity.h"
+#include "VoxelLandM4IdentitySerialization.h"
 
 #include "Data/Structs/VoxelLandCanonicalWriter.h"
 #include "Data/Structs/VoxelLandM4IdentityRecord.h"
@@ -14,15 +15,22 @@
 #include "World/VoxelLandM4CurveValidation.h"
 #include "World/VoxelLandM4Preparation.h"
 
-namespace
+class FVoxelLandM4WorldIdentityInternals final
 {
-void M4WorldIdentityU64(FCanonicalWriter& W, uint64 V)
+public:
+	static void M4WorldIdentityU64(FCanonicalWriter& W, uint64 V);
+	static void M4WorldIdentityGuid(FCanonicalWriter& W, const FGuid& G);
+	static bool M4WorldIdentityOverrides(FCanonicalWriter& W, const FVoxelLandM4ControlSnapshot& Channel);
+	static int64 M4WorldIdentityHash(const TArray<uint8>& Bytes);
+};
+
+void FVoxelLandM4WorldIdentityInternals::M4WorldIdentityU64(FCanonicalWriter& W, uint64 V)
 {
 	W.U32(uint32(V));
 	W.U32(uint32(V >> 32));
 }
 
-void M4WorldIdentityGuid(FCanonicalWriter& W, const FGuid& G)
+void FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(FCanonicalWriter& W, const FGuid& G)
 {
 	W.U32(G.A);
 	W.U32(G.B);
@@ -30,44 +38,88 @@ void M4WorldIdentityGuid(FCanonicalWriter& W, const FGuid& G)
 	W.U32(G.D);
 }
 
-int64 M4WorldIdentityHash(const TArray<uint8>& Bytes)
+bool FVoxelLandM4WorldIdentityInternals::M4WorldIdentityOverrides(
+	FCanonicalWriter& W, const FVoxelLandM4ControlSnapshot& Channel)
+{
+	TArray<const FVoxelLandParameterOverride*> Sorted;
+	for (const FVoxelLandParameterOverride& Override : Channel.Overrides)
+	{
+		Sorted.Add(&Override);
+	}
+	Sorted.Sort([](const FVoxelLandParameterOverride& A, const FVoxelLandParameterOverride& B) {
+		const FGuid& X = A.ParameterId;
+		const FGuid& Y = B.ParameterId;
+		if (X.A != Y.A)
+		{
+			return X.A < Y.A;
+		}
+		if (X.B != Y.B)
+		{
+			return X.B < Y.B;
+		}
+		if (X.C != Y.C)
+		{
+			return X.C < Y.C;
+		}
+		return X.D < Y.D;
+	});
+	W.U32(uint32(Sorted.Num()));
+	for (const FVoxelLandParameterOverride* O : Sorted)
+	{
+		M4WorldIdentityGuid(W, O->ParameterId);
+		W.U8(uint8(O->Type));
+		switch (O->Type)
+		{
+			case EVoxelLandGraphValueType::Float:
+				if (!FMath::IsFinite(O->FloatValue))
+				{
+					return false;
+				}
+				W.Float(O->FloatValue);
+				break;
+			case EVoxelLandGraphValueType::Int32:
+				W.U32(uint32(O->IntValue));
+				break;
+			case EVoxelLandGraphValueType::Bool:
+				W.U8(O->BoolValue ? 1 : 0);
+				break;
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
+int64 FVoxelLandM4WorldIdentityInternals::M4WorldIdentityHash(const TArray<uint8>& Bytes)
 {
 	const uint64 Hash = FXxHash64::HashBuffer(Bytes.GetData(), Bytes.Num()).Hash;
 	int64 Bits = 0;
 	FMemory::Memcpy(&Bits, &Hash, sizeof(Bits));
 	return Bits;
 }
-}
 
 bool VoxelLandM4WorldIdentity::CaptureVersion(
 	const FVoxelLandM4WorldSnapshot& S, int32 Version, FVoxelLandM4IdentityRecord& Out, FString& Error)
 {
 	Error.Reset();
-	if ((Version != 1 && Version != 2 && Version != 3 && Version != 4 && Version != 5 && Version != 6)
-	    || (Version < 4 && S.HeightStage.Version != 0)
-	    || (Version < 5 && S.UnlimitedBackend != EVoxelLandM4UnlimitedBackend::LegacyFloat)
-	    || (S.UnlimitedBackend != EVoxelLandM4UnlimitedBackend::LegacyFloat
-	        && S.UnlimitedBackend != EVoxelLandM4UnlimitedBackend::FixedLattice)
-	    || (S.UnlimitedBackend == EVoxelLandM4UnlimitedBackend::FixedLattice
-	        && (S.Domain.Mode != EVoxelLandM4DomainMode::Unlimited || S.Domain.bGlobalErosion
-	            || ((S.bOverhangEnabled && S.OverhangAmplitudeQ8 != 0)
-	                || (S.HeightDetail.bEnabled && S.HeightDetail.AmplitudeQ8 != 0))
-	            && Version < 6
-	            || (S.bOverhangEnabled && S.OverhangAmplitudeQ8 != 0
-	                && !VoxelLandM4FixedLattice::IsShapingFrequencySupported(S.OverhangFrequencyPerCm))
-	            || (S.HeightDetail.bEnabled && S.HeightDetail.AmplitudeQ8 != 0
-	                && !VoxelLandM4FixedLattice::IsShapingFrequencySupported(S.HeightDetail.FrequencyPerCm))))
-	    || IsInGameThread() || S.FormatVersion != 1 || S.VoxelSizeCm < 1 || S.VoxelSizeCm > 2000000
-	    || (S.Domain.Mode == EVoxelLandM4DomainMode::Unlimited && S.VoxelSizeCm > 134217)
-	    || VoxelLandM4Domain::Validate(S.Domain) || S.Smooth.Version != 1 || !FMath::IsFinite(S.Smooth.Strength)
-	    || S.Smooth.Strength < 0.f || S.Smooth.Strength > 1.f || S.OverhangAmplitudeQ8 < 0
-	    || S.OverhangAmplitudeQ8 > 128000 || S.OverhangBandQ8 < 1 || S.OverhangBandQ8 > 1280000
-	    || S.OverhangAmplitudeQ8 > S.OverhangBandQ8 || !FMath::IsFinite(S.OverhangFrequencyPerCm)
-	    || S.OverhangFrequencyPerCm <= 0.f || S.OverhangFrequencyPerCm > 1.f || S.OverhangSalt < 0
-	    || !S.OverhangNodeId.IsValid() || S.HeightDetail.AlgorithmVersion != 1 || S.HeightDetail.AmplitudeQ8 < 0
-	    || S.HeightDetail.AmplitudeQ8 > 1280000 || !FMath::IsFinite(S.HeightDetail.FrequencyPerCm)
-	    || S.HeightDetail.FrequencyPerCm <= 0.f || S.HeightDetail.FrequencyPerCm > 1.f
-	    || !S.HeightDetail.NodeId.IsValid())
+	if (Version != 1
+		|| (S.Domain.Mode == EVoxelLandM4DomainMode::Unlimited
+			&& (S.Domain.bGlobalErosion
+				|| (S.bOverhangEnabled && S.OverhangAmplitudeQ8 != 0
+					&& !VoxelLandM4FixedLattice::IsShapingFrequencySupported(S.OverhangFrequencyPerCm))
+				|| (S.HeightDetail.bEnabled && S.HeightDetail.AmplitudeQ8 != 0
+					&& !VoxelLandM4FixedLattice::IsShapingFrequencySupported(S.HeightDetail.FrequencyPerCm))))
+		|| IsInGameThread() || S.FormatVersion != 1 || S.VoxelSizeCm < 1 || S.VoxelSizeCm > 2000000
+		|| (S.Domain.Mode == EVoxelLandM4DomainMode::Unlimited && S.VoxelSizeCm > 134217)
+		|| VoxelLandM4Domain::Validate(S.Domain) || S.Smooth.Version != 1 || !FMath::IsFinite(S.Smooth.Strength)
+		|| S.Smooth.Strength < 0.f || S.Smooth.Strength > 1.f || S.OverhangAmplitudeQ8 < 0
+		|| S.OverhangAmplitudeQ8 > 128000 || S.OverhangBandQ8 < 1 || S.OverhangBandQ8 > 1280000
+		|| S.OverhangAmplitudeQ8 > S.OverhangBandQ8 || !FMath::IsFinite(S.OverhangFrequencyPerCm)
+		|| S.OverhangFrequencyPerCm <= 0.f || S.OverhangFrequencyPerCm > 1.f || S.OverhangSalt < 0
+		|| !S.OverhangNodeId.IsValid() || S.HeightDetail.AlgorithmVersion != 1 || S.HeightDetail.AmplitudeQ8 < 0
+		|| S.HeightDetail.AmplitudeQ8 > 1280000 || !FMath::IsFinite(S.HeightDetail.FrequencyPerCm)
+		|| S.HeightDetail.FrequencyPerCm <= 0.f || S.HeightDetail.FrequencyPerCm > 1.f
+		|| !S.HeightDetail.NodeId.IsValid())
 	{
 		Error = TEXT("Invalid or unsupported M4 identity inputs, or capture was called on the game thread");
 		return false;
@@ -92,7 +144,7 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 		{
 			return false;
 		}
-		if (S.UnlimitedBackend == EVoxelLandM4UnlimitedBackend::FixedLattice)
+		if (S.Domain.Mode == EVoxelLandM4DomainMode::Unlimited)
 		{
 			FVoxelLandGeneratorSettings Settings;
 			Settings.Program = Programs[I];
@@ -110,43 +162,52 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 			}
 		}
 	}
-	// Unlimited uses the same control program/curve encoding but no global grid.
-	// A fixed synthetic finite domain extracts just that common encoding.
-	FVoxelLandM4WorldSnapshot KeySnapshot = S;
-	if (S.Domain.Mode == EVoxelLandM4DomainMode::Unlimited)
-	{
-		KeySnapshot.Domain.Mode = EVoxelLandM4DomainMode::Finite;
-		KeySnapshot.Domain.bGlobalErosion = false;
-		KeySnapshot.Domain.OriginXCm = 0;
-		KeySnapshot.Domain.OriginYCm = 0;
-		KeySnapshot.Domain.CellsX = 1;
-		KeySnapshot.Domain.CellsY = 1;
-		KeySnapshot.Domain.GridSpacingCm = 1;
-	}
+	return VoxelLandM4WorldIdentityInternal::SerializeValidated(
+		S, Version, *Programs[0], *Programs[1], *Programs[2], Out, Error);
+}
+
+bool VoxelLandM4WorldIdentityInternal::SerializeValidated(const FVoxelLandM4WorldSnapshot& S, int32 Version,
+	const FVoxelLandProgram& Continental, const FVoxelLandProgram& Mountain, const FVoxelLandProgram& Peaks,
+	FVoxelLandM4IdentityRecord& Out, FString& Error)
+{
 	TArray<uint8> Candidate;
-	if (const FVoxelLandError Failure = VoxelLandM4PrepassIdentity::BuildCandidate(KeySnapshot, *Programs[0],
-		*Programs[1], *Programs[2], Candidate, S.HeightStage.Version == 1 ? 3u : (Version == 1 ? 1u : 2u)))
+	if (const FVoxelLandError Failure =
+			VoxelLandM4PrepassIdentity::BuildWorldInputs(S, Continental, Mountain, Peaks, Candidate))
 	{
 		Error = Failure.Message;
 		return false;
 	}
+	return SerializeFromPrepass(S, Version, Continental, Mountain, Peaks, Candidate, Out, Error);
+}
+
+bool VoxelLandM4WorldIdentityInternal::SerializeFromPrepass(const FVoxelLandM4WorldSnapshot& S, int32 Version,
+	const FVoxelLandProgram& Continental, const FVoxelLandProgram& Mountain, const FVoxelLandProgram& Peaks,
+	const TArray<uint8>& Candidate, FVoxelLandM4IdentityRecord& Out, FString& Error)
+{
+	if (Version != 1)
+	{
+		Error = TEXT("Unsupported world identity version");
+		return false;
+	}
+
 	FCanonicalWriter W;
 	W.U8('V');
 	W.U8('L');
 	W.U8('W');
-	W.U8('I');
+	W.U8('5');
 	W.U32(uint32(Version)); // identity encoding
-	W.U32(1); // channel seed namespaces and height combination
-	W.U32(1); // control quantization, curve lookup and bilinear interpolation
-	W.U32(1); // height-to-density / slope normalization
-	W.U32(1); // overhang algorithm
+	W.U32(1);               // channel seed namespaces and height combination
+	W.U32(1);               // control quantization, curve lookup and bilinear interpolation
+	W.U32(1);               // height-to-density / slope normalization
+	W.U32(1);               // overhang algorithm
 	W.U8(uint8(S.Domain.Mode));
 	W.U32(uint32(S.VoxelSizeCm));
 	W.U32(uint32(Candidate.Num()));
 	W.Bytes.Append(Candidate);
-	for (const auto& Program : Programs)
+	const FVoxelLandProgram* Programs[] = {&Continental, &Mountain, &Peaks};
+	for (const auto* Program : Programs)
 	{
-		M4WorldIdentityU64(W, Program->GetFingerprint());
+		FVoxelLandM4WorldIdentityInternals::M4WorldIdentityU64(W, Program->GetFingerprint());
 	}
 	W.U8(S.bNormalizeSlope ? 1 : 0);
 	W.U32(S.Smooth.Version);
@@ -161,7 +222,7 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 		W.U32(uint32(S.OverhangAmplitudeQ8));
 		W.U32(uint32(S.OverhangBandQ8));
 		W.Float(S.OverhangFrequencyPerCm);
-		M4WorldIdentityGuid(W, S.OverhangNodeId);
+		FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.OverhangNodeId);
 		W.U32(uint32(S.OverhangSalt));
 	}
 	W.U32(uint32(S.HeightDetail.AlgorithmVersion));
@@ -170,36 +231,27 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 	{
 		W.U32(uint32(S.HeightDetail.AmplitudeQ8));
 		W.Float(S.HeightDetail.FrequencyPerCm);
-		M4WorldIdentityGuid(W, S.HeightDetail.NodeId);
+		FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.HeightDetail.NodeId);
 		W.U32(S.HeightDetail.Salt);
 	}
-	if (Version >= 3)
+	const FVoxelLandM4ControlSnapshot* Channels[] = {&S.Continental, &S.Mountain, &S.Peaks};
+	for (const FVoxelLandM4ControlSnapshot* Channel : Channels)
 	{
-		// Source fingerprints are validated by ProgramCodec::Load above.
-		// Keep these separate from the prepass key: an unreachable source edit
-		// changes the full descriptor but not its compiled upstream program.
-		for (const FVoxelLandM4ControlSnapshot* Channel : Channels)
+		FVoxelLandM4WorldIdentityInternals::M4WorldIdentityU64(W, uint64(Channel->Payload.SourceFingerprint));
+		if (!FVoxelLandM4WorldIdentityInternals::M4WorldIdentityOverrides(W, *Channel))
 		{
-			M4WorldIdentityU64(W, uint64(Channel->Payload.SourceFingerprint));
+			Error = TEXT("Invalid world identity override");
+			return false;
 		}
 	}
-	if (Version >= 4)
-	{
-		W.U32(uint32(S.HeightStage.Version));
-		M4WorldIdentityGuid(W, S.HeightStage.OutputNodeId);
-		M4WorldIdentityGuid(W, S.HeightStage.ContinentalInputId);
-		M4WorldIdentityGuid(W, S.HeightStage.MountainInputId);
-		M4WorldIdentityGuid(W, S.HeightStage.PeaksInputId);
-	}
-	if (Version >= 5)
-	{
-		W.U8(uint8(S.UnlimitedBackend));
-		W.U32(1); // fixed-lattice numeric/noise contract
-	}
-	if (Version >= 6)
-	{
-		W.U32(1);
-	} // fixed-lattice 2D/3D shaping contract
+	W.U32(uint32(S.HeightStage.Version));
+	FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.HeightStage.OutputNodeId);
+	FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.HeightStage.ContinentalInputId);
+	FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.HeightStage.MountainInputId);
+	FVoxelLandM4WorldIdentityInternals::M4WorldIdentityGuid(W, S.HeightStage.PeaksInputId);
+	W.U32(1); // fixed-lattice numeric/noise contract
+	W.U32(1); // fixed-lattice 2D/3D shaping contract
+
 	if (W.Bytes.Num() > 8 * 1024 * 1024)
 	{
 		Error = TEXT("M4 world identity exceeds its supported size");
@@ -208,7 +260,7 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 	FVoxelLandM4IdentityRecord Result;
 	Result.FormatVersion = Version;
 	Result.CanonicalBytes = MoveTemp(W.Bytes);
-	Result.FingerprintBits = M4WorldIdentityHash(Result.CanonicalBytes);
+	Result.FingerprintBits = FVoxelLandM4WorldIdentityInternals::M4WorldIdentityHash(Result.CanonicalBytes);
 	Out = MoveTemp(Result);
 	return true;
 }
@@ -216,25 +268,14 @@ bool VoxelLandM4WorldIdentity::CaptureVersion(
 bool VoxelLandM4WorldIdentity::Capture(
 	const FVoxelLandM4WorldSnapshot& S, FVoxelLandM4IdentityRecord& Out, FString& Error)
 {
-	const bool bFixedShaping = S.UnlimitedBackend == EVoxelLandM4UnlimitedBackend::FixedLattice
-	                           && ((S.bOverhangEnabled && S.OverhangAmplitudeQ8 != 0)
-	                               || (S.HeightDetail.bEnabled && S.HeightDetail.AmplitudeQ8 != 0));
-	return CaptureVersion(S,
-		bFixedShaping
-			? 6
-			: S.UnlimitedBackend == EVoxelLandM4UnlimitedBackend::FixedLattice
-			? 5
-			: (S.HeightStage.Version == 1 ? 4 : 3),
-		Out, Error);
+	return CaptureVersion(S, 1, Out, Error);
 }
 
 bool VoxelLandM4WorldIdentity::Matches(
 	const FVoxelLandM4IdentityRecord& Record, const FVoxelLandM4WorldSnapshot& Snapshot, FString& Error)
 {
-	if ((Record.FormatVersion != 1 && Record.FormatVersion != 2 && Record.FormatVersion != 3
-	     && Record.FormatVersion != 4 && Record.FormatVersion != 5 && Record.FormatVersion != 6)
-	    || Record.CanonicalBytes.Num() < 8 || Record.CanonicalBytes.Num() > 8 * 1024 * 1024
-	    || Record.FingerprintBits != M4WorldIdentityHash(Record.CanonicalBytes))
+	if (Record.FormatVersion != 1 || Record.CanonicalBytes.Num() < 8 || Record.CanonicalBytes.Num() > 8 * 1024 * 1024
+		|| Record.FingerprintBits != FVoxelLandM4WorldIdentityInternals::M4WorldIdentityHash(Record.CanonicalBytes))
 	{
 		Error = TEXT("Unsupported or corrupt M4 identity record");
 		return false;

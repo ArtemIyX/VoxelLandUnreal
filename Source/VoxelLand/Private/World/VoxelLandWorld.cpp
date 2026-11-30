@@ -22,6 +22,7 @@
 #include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "ProfilingDebugging/CountersTrace.h"
+#include "UObject/StrongObjectPtr.h"
 
 TRACE_DECLARE_INT_COUNTER(VoxelQueued, TEXT("VoxelLand/Queued"));
 TRACE_DECLARE_INT_COUNTER(VoxelOutstanding, TEXT("VoxelLand/Outstanding"));
@@ -37,12 +38,12 @@ TRACE_DECLARE_MEMORY_COUNTER(VoxelMeshBytes, TEXT("VoxelLand/MeshBytes"));
 
 namespace VoxelLandWorldPrivate
 {
-constexpr int32 MaxWorkers = 4;
-constexpr int32 MaxRecords = 8192;
-
 class FWorker final : public FRunnable
 {
 public:
+	static constexpr int32 MaxWorkers = 4;
+	static constexpr int32 MaxRecords = 8192;
+
 	explicit FWorker(TSharedRef<FSharedWork, ESPMode::ThreadSafe> InWork)
 		: Work(InWork) {}
 
@@ -308,38 +309,97 @@ void AVoxelLandWorld::UnbindWorldTearDown()
 
 void AVoxelLandWorld::Initialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator)
 {
+	TryInitialize(MoveTemp(Generator));
+}
+
+bool AVoxelLandWorld::TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
+	const FVoxelLandChunkKey* Startup)
+{
 	check(IsInGameThread());
 	UWorld* World = GetWorld();
 	if (bLifecycleEnded || IsActorBeingDestroyed() || HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) || !World
 	    || World->bIsTearingDown)
 	{
-		return;
+		return false;
 	}
-	Shutdown();
 	if (!Generator)
 	{
-		return;
+		LastInitializationError = TEXT("Generator is missing.");
+		return false;
 	}
-	BindWorldTearDown();
-	State = MakeUnique<FVoxelLandWorldState>();
-	State->Generator = Generator;
-	State->bServer = bDataOnly || GetNetMode() == NM_DedicatedServer;
-	State->RegionDimensions = FIntVector(
+	TUniquePtr<FVoxelLandWorldState> Candidate = MakeUnique<FVoxelLandWorldState>();
+	Candidate->Generator = Generator;
+	Candidate->bServer = bDataOnly || GetNetMode() == NM_DedicatedServer;
+	Candidate->RegionDimensions = FIntVector(
 		FMath::Clamp(RegionSize.X, 1, 32), FMath::Clamp(RegionSize.Y, 1, 32), FMath::Clamp(RegionSize.Z, 1, 8));
-	const int32 Count = FMath::Clamp(WorkerCount, 1, MaxWorkers);
+	if (Startup)
+	{
+		if (Startup->LOD != 0 || !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
+				Startup->Coordinate, Generator->GetProfile().VoxelSizeCm, Generator->IsM4Unlimited()))
+		{
+			LastInitializationError = TEXT("Startup chunk exceeds the supported coordinate range.");
+			return false;
+		}
+		if (const FVoxelLandError Error = Generator->ValidateM4ChunkDemand(*Startup))
+		{
+			LastInitializationError = FString::Printf(TEXT("Startup chunk is invalid: %s"), *Error.Message);
+			return false;
+		}
+		FRecord& Record = Candidate->Records.Add(*Startup);
+		Record.bExplicit = true;
+		Record.bQueued = true;
+		Candidate->bDemandComplete = false;
+	}
+	const int32 Count = FMath::Clamp(WorkerCount, 1, FWorker::MaxWorkers);
 	for (int32 I = 0; I < Count; ++I)
 	{
-		auto Worker = MakeUnique<FWorker>(State->Work);
-		FRunnableThread* Thread = FRunnableThread::Create(Worker.Get(), *FString::Printf(TEXT("VoxelLandWorker%d"), I));
+		auto Worker = MakeUnique<FWorker>(Candidate->Work);
+		FRunnableThread* Thread = nullptr;
+#if WITH_DEV_AUTOMATION_TESTS
+		if (!bFailWorkerStartForTests)
+#endif
+		{
+			Thread = FRunnableThread::Create(Worker.Get(), *FString::Printf(TEXT("VoxelLandWorker%d"), I));
+		}
 		if (!Thread)
 		{
-			UE_LOG(LogTemp, Error, TEXT("VoxelLand: unable to start worker"));
+#if WITH_DEV_AUTOMATION_TESTS
+			if (!bFailWorkerStartForTests)
+#endif
+			{
+				UE_LOG(LogTemp, Error, TEXT("VoxelLand: unable to start worker"));
+			}
 			continue;
 		}
-		State->Workers.Add(MoveTemp(Worker));
-		State->Threads.Add(Thread);
+		Candidate->Workers.Add(MoveTemp(Worker));
+		Candidate->Threads.Add(Thread);
 	}
+	if (Candidate->Threads.IsEmpty())
+	{
+		LastInitializationError = TEXT("Unable to start terrain workers");
+		return false;
+	}
+	const uint64 PreviousEpoch = ConfigurationEpoch;
+	Shutdown();
+	if (ConfigurationEpoch != PreviousEpoch + 1 || bLifecycleEnded || IsActorBeingDestroyed()
+		|| !GetWorld() || GetWorld()->bIsTearingDown)
+	{
+		Candidate->Work->bStop.Store(true);
+		for (int32 Index = 0; Index < Candidate->Threads.Num(); ++Index)
+		{
+			Candidate->Work->Wake->Trigger();
+		}
+		for (FRunnableThread* Thread : Candidate->Threads)
+		{
+			Thread->WaitForCompletion();
+			delete Thread;
+		}
+		return false;
+	}
+	BindWorldTearDown();
+	State = MoveTemp(Candidate);
 	SetActorTickEnabled(true);
+	return true;
 }
 
 void AVoxelLandWorld::Shutdown()
@@ -360,46 +420,63 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 	{
 		return;
 	}
-	++State->Epoch;
-	for (auto& Pair : State->Records)
+	TUniquePtr<FVoxelLandWorldState> Retired = MoveTemp(State);
+	TArray<TStrongObjectPtr<AVoxelLandRegion>> RetiredRegions;
+	if (bDestroyRegionActors)
+	{
+		RetiredRegions.Reserve(Regions.Num());
+		for (AVoxelLandRegion* Region : Regions)
+		{
+			if (IsValid(Region))
+			{
+				RetiredRegions.Emplace(Region);
+			}
+		}
+	}
+	Regions.Empty();
+	++Retired->Epoch;
+	for (auto& Pair : Retired->Records)
 	{
 		if (Pair.Value.Cancel)
 		{
 			Pair.Value.Cancel->bCancelled.Store(true);
 		}
 	}
-	if (bDestroyRegionActors)
+	Retired->Work->bStop.Store(true);
+	for (int32 I = 0; I < Retired->Threads.Num(); ++I)
 	{
-		for (AVoxelLandRegion* Region : Regions)
+		Retired->Work->Wake->Trigger();
+	}
+#if WITH_DEV_AUTOMATION_TESTS
+	if (ShutdownHookForTests)
+	{
+		TFunction<void()> Hook = MoveTemp(ShutdownHookForTests);
+		Hook();
+	}
+#endif
+	for (const TStrongObjectPtr<AVoxelLandRegion>& Region : RetiredRegions)
+	{
+		if (IsValid(Region.Get()))
 		{
-			if (IsValid(Region))
-			{
-				Region->SetActorHiddenInGame(true);
-				Region->Destroy();
-			}
+			Region->SetActorHiddenInGame(true);
+			Region->Destroy();
 		}
 	}
-	Regions.Empty();
-	State->Work->bStop.Store(true);
-	for (int32 I = 0; I < State->Threads.Num(); ++I)
-	{
-		State->Work->Wake->Trigger();
-	}
-	for (FRunnableThread* Thread : State->Threads)
+	for (FRunnableThread* Thread : Retired->Threads)
 	{
 		Thread->WaitForCompletion();
 		delete Thread;
 	}
-	State.Reset();
 }
 
 bool AVoxelLandWorld::RequestChunk(const FVoxelLandChunkKey& Key)
 {
 	check(IsInGameThread());
 	if (!State || Key.LOD != 0
-	    || !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
-		    Key.Coordinate, State->Generator->GetProfile().VoxelSizeCm, State->Generator->IsM4Unlimited())
-	    || (State->Records.Num() >= FMath::Clamp(MaxResidentChunks, 1, MaxRecords) && !State->Records.Contains(Key)))
+		|| !VoxelLandMeshCoordinates::IsKeyInPrecisionRange(
+			Key.Coordinate, State->Generator->GetProfile().VoxelSizeCm, State->Generator->IsM4Unlimited())
+		|| (State->Records.Num() >= FMath::Clamp(MaxResidentChunks, 1, FWorker::MaxRecords)
+			&& !State->Records.Contains(Key)))
 	{
 		return false;
 	}
@@ -499,7 +576,7 @@ void AVoxelLandWorld::SetRegionHidden(FIntVector Region, bool bRegionHidden)
 	}
 	if (bRegionHidden)
 	{
-		if (State->HiddenRegions.Num() >= MaxRecords && !State->HiddenRegions.Contains(Region))
+		if (State->HiddenRegions.Num() >= FWorker::MaxRecords && !State->HiddenRegions.Contains(Region))
 		{
 			return;
 		}
@@ -572,6 +649,12 @@ int32 AVoxelLandWorld::GetDemandedChunkCount() const
 		}
 	}
 	return Count;
+}
+
+bool AVoxelLandWorld::IsExplicitChunkForTests(const FVoxelLandChunkKey& Key) const
+{
+	const FRecord* Record = State ? State->Records.Find(Key) : nullptr;
+	return Record && Record->bExplicit && Record->bQueued;
 }
 
 bool AVoxelLandWorld::IsChunkDemanded(FIntVector Coordinate) const
@@ -653,7 +736,7 @@ void AVoxelLandWorld::UpdateDemand()
 	const FIntVector NewChunk(
 		FMath::FloorToInt(Position.X), FMath::FloorToInt(Position.Y), FMath::FloorToInt(Position.Z));
 	const int32 H = FMath::Clamp(HorizontalRadius, 1, 8) + 1, V = FMath::Clamp(VerticalRadius, 1, 4) + 1;
-	const int32 Limit = FMath::Clamp(MaxResidentChunks, 1, MaxRecords);
+	const int32 Limit = FMath::Clamp(MaxResidentChunks, 1, FWorker::MaxRecords);
 	const FVector Direction = State->ViewVelocity.GetSafeNormal();
 	auto SectorAxis = [](double Value) {
 		return Value > 0.25 ? 1 : Value < -0.25 ? -1 : 0;

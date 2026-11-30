@@ -12,22 +12,47 @@ namespace
 constexpr EAutomationTestFlags M4UnlimitedDetailFlags =
 	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::EngineFilter;
 
-FVoxelLandProgramDraft M4UnlimitedDetailControl(bool bX, float Constant)
+FVoxelLandProgramDraft M4UnlimitedDetailControl(bool bUseNoise, float Value)
 {
 	FVoxelLandProgramDraft Draft;
-	Draft.RegisterCount = bX ? 2 : 1;
-	Draft.Constants = {Constant};
-	FVoxelLandInstruction Input, Load, Multiply, Store;
-	Input.Op = EVoxelLandOpcode::LoadX;
-	Load.Op = EVoxelLandOpcode::LoadConstant;
-	Load.Dst = bX ? 1 : 0;
-	Multiply.Op = EVoxelLandOpcode::Multiply;
-	Multiply.A = 0;
-	Multiply.B = 1;
-	Multiply.Dst = 0;
+	FVoxelLandInstruction Store;
 	Store.Op = EVoxelLandOpcode::StoreDensity;
-	Draft.Instructions = bX ? TArray<FVoxelLandInstruction>({Input, Load, Multiply, Store})
-							: TArray<FVoxelLandInstruction>({Load, Store});
+	if (!bUseNoise)
+	{
+		FVoxelLandInstruction Load;
+		Load.Op = EVoxelLandOpcode::LoadConstant;
+		Draft.RegisterCount = 1;
+		Draft.Constants = {Value};
+		Draft.Instructions = {Load, Store};
+		return Draft;
+	}
+
+	Draft.RegisterCount = 3;
+	Draft.Constants = {Value, 1.f, 0.5f, 2.f};
+
+	FVoxelLandSeedSlot Seed;
+	Seed.NodeId = FGuid(1, 2, 3, 4);
+	Draft.Seeds.Add(Seed);
+
+	FVoxelLandNoiseConfig Noise;
+	Noise.Frequency.Index = 0;
+	Noise.Octaves.Index = 1;
+	Noise.Gain.Index = 2;
+	Noise.Lacunarity.Index = 3;
+	Draft.Noise.Add(Noise);
+
+	FVoxelLandInstruction X;
+	X.Op = EVoxelLandOpcode::LoadX;
+	FVoxelLandInstruction Y;
+	Y.Op = EVoxelLandOpcode::LoadY;
+	Y.Dst = 1;
+	FVoxelLandInstruction Sample;
+	Sample.Op = EVoxelLandOpcode::Value2;
+	Sample.A = 0;
+	Sample.B = 1;
+	Sample.Dst = 2;
+	Store.A = 2;
+	Draft.Instructions = {X, Y, Sample, Store};
 	return Draft;
 }
 
@@ -87,6 +112,7 @@ bool M4UnlimitedDetailOverlap(const FVoxelLandChunkData& Left, const FVoxelLandC
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FVoxelLandM4UnlimitedDetailChunkTest, "VoxelLand.M4.HeightDetail.Unlimited", M4UnlimitedDetailFlags)
+
 bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 {
 	bool Overlap[2][2][3] = {};
@@ -102,7 +128,7 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 		{
 			TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
 			if (FVoxelLandProgram::Validate(
-					M4UnlimitedDetailControl(I == 0, I == 0 ? 0.0001f : float(I) * 0.2f), Program))
+				M4UnlimitedDetailControl(I == 0, I == 0 ? 0.0001f : float(I) * 0.2f), Program))
 			{
 				return false;
 			}
@@ -125,7 +151,6 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 		{
 			return false;
 		}
-		FVoxelLandM4OverhangConfig Overhang;
 		FVoxelLandM4HeightDetailConfig Detail;
 		Detail.bEnabled = true;
 		Detail.AmplitudeQ8 = 128000;
@@ -142,12 +167,19 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 					return false;
 				}
 				Final.Profile.VoxelSizeCm = 100.f;
+				FVoxelLandM4UnlimitedConfig Config;
+				Config.ContinentalGenerator = Controls[0];
+				Config.MountainGenerator = Controls[1];
+				Config.PeaksGenerator = Controls[2];
+				Config.ContinentalCurve = Curve;
+				Config.MountainCurve = Curve;
+				Config.PeaksCurve = Curve;
+				Config.bNormalizeSlope = Slope != 0;
+				Config.HeightDetail = Detail;
 				auto Generate = [&](const FVoxelLandChunkKey& K,
-									TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& Out,
-									TFunctionRef<bool()> Cancel) {
-					return VoxelLandM4Unlimited::GenerateChunk(Final, Overhang, Slope != 0, 0, *Controls[0],
-						*Workers[0], *Curve, *Controls[1], *Workers[1], *Curve, *Controls[2], *Workers[2], *Curve, K,
-						Out, Cancel, TOptional<FVoxelLandM4SmoothSettings>(), Detail);
+					TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& Out,
+					TFunctionRef<bool()> Cancel) {
+					return VoxelLandM4Unlimited::GenerateChunk(Final, Config, K, Out, Cancel);
 				};
 				TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> Base, Again;
 				const FVoxelLandError FirstError = Generate(Key, Base, [] { return false; });
@@ -161,23 +193,13 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 					return false;
 				}
 				TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> Plain;
-				if (VoxelLandM4Unlimited::GenerateChunk(Final, Overhang, Slope != 0, 0, *Controls[0], *Workers[0],
-						*Curve, *Controls[1], *Workers[1], *Curve, *Controls[2], *Workers[2], *Curve, Key, Plain,
-						[] { return false; }))
+				FVoxelLandM4UnlimitedConfig PlainConfig = Config;
+				PlainConfig.HeightDetail = FVoxelLandM4HeightDetailConfig();
+				if (VoxelLandM4Unlimited::GenerateChunk(Final, PlainConfig, Key, Plain, [] { return false; }))
 				{
 					return false;
 				}
 				DetailChangesOutput &= Plain->Density != Base->Density;
-				FVoxelLandM4UnlimitedConfig Config;
-				Config.ContinentalGenerator = Controls[0];
-				Config.MountainGenerator = Controls[1];
-				Config.PeaksGenerator = Controls[2];
-				Config.ContinentalCurve = Curve;
-				Config.MountainCurve = Curve;
-				Config.PeaksCurve = Curve;
-				Config.bNormalizeSlope = Slope != 0;
-				Config.Overhang = Overhang;
-				Config.HeightDetail = Detail;
 				TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> LocalGenerator;
 				if (FVoxelLandGenerator::CreateM4Unlimited(Final, Config, LocalGenerator) || !LocalGenerator)
 				{
@@ -204,13 +226,13 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 				InvalidDetail.HeightDetail.bEnabled = false;
 				InvalidDetail.HeightDetail.AlgorithmVersion = 2;
 				DisabledInvalidRejected &= bool(FVoxelLandGenerator::CreateM4Unlimited(Final, InvalidDetail, Rejected))
-										&& Rejected == LocalGenerator;
+					&& Rejected == LocalGenerator;
 				UnsafeControlRejected &=
 					bool(FVoxelLandGenerator::CreateM4Unlimited(Final, Nested, Rejected)) && Rejected == LocalGenerator;
 				TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> PriorIntegrated = IntegratedChunk;
 				WrongWorkerRejected &= LocalGenerator->GenerateChunk(Key, *Workers[0], PriorIntegrated).Code
-										== EVoxelLandErrorCode::InvalidContext
-									&& PriorIntegrated == IntegratedChunk;
+					== EVoxelLandErrorCode::InvalidContext
+					&& PriorIntegrated == IntegratedChunk;
 				if (!Smooth && !Slope)
 				{
 					// A dedicated thread cannot match the scheduler worker's owner.
@@ -218,16 +240,16 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 						Async(EAsyncExecution::Thread, [&LocalGenerator, &LocalWorker, &Key, &IntegratedChunk]() {
 							TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> Prior = IntegratedChunk;
 							return LocalGenerator->GenerateChunk(Key, *LocalWorker, Prior).Code
-									== EVoxelLandErrorCode::InvalidContext
-								&& Prior == IntegratedChunk;
+							       == EVoxelLandErrorCode::InvalidContext
+							       && Prior == IntegratedChunk;
 						}).Get();
 				}
 				ExplicitFilterRejected &= LocalGenerator
-												  ->GenerateSmoothedChunkCancellable(Key, *LocalWorker, true, 0.5f,
-													  PriorIntegrated, [] { return false; })
-												  .Code
-										   == EVoxelLandErrorCode::InvalidContext
-									   && PriorIntegrated == IntegratedChunk;
+				                          ->GenerateSmoothedChunkCancellable(Key, *LocalWorker, true, 0.5f,
+					                          PriorIntegrated, [] { return false; })
+				                          .Code
+					== EVoxelLandErrorCode::InvalidContext
+					&& PriorIntegrated == IntegratedChunk;
 				for (int32 Axis = 0; Axis < 3; ++Axis)
 				{
 					FVoxelLandChunkKey Neighbor = Key;
@@ -261,7 +283,7 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 				const FVoxelLandError CancelError = Generate(Key, Prior, [&Checks] { return ++Checks >= 4; });
 				CancelledPreserved |= CancelError.Code == EVoxelLandErrorCode::Cancelled && Prior == Base;
 				FVoxelLandChunkKey Far = Key;
-				Far.Coordinate.X = 100000;
+				Far.Coordinate.X = MAX_int32;
 				IntegratedRangeRejected &=
 					LocalGenerator->ValidateM4ChunkDemand(Far).Code == EVoxelLandErrorCode::NonFiniteCoordinate;
 				Prior = Base;
@@ -286,7 +308,7 @@ bool FVoxelLandM4UnlimitedDetailChunkTest::RunTest(const FString& Parameters)
 			for (int32 Axis = 0; Axis < 3; ++Axis)
 			{
 				TestTrue(FString::Printf(
-							 TEXT("shared negative-coordinate plane, smooth %d slope %d axis %d"), Smooth, Slope, Axis),
+						TEXT("shared negative-coordinate plane, smooth %d slope %d axis %d"), Smooth, Slope, Axis),
 					Overlap[Smooth][Slope][Axis]);
 			}
 		}

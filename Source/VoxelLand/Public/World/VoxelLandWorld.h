@@ -7,6 +7,7 @@
 
 class FVoxelLandGenerator;
 class UVoxelLandWorldSettings;
+class UVoxelLandWorldDefinition;
 class UVoxelLandM4WorldConfig;
 class UPrimitiveComponent;
 class FVoxelLandInitializationJob;
@@ -57,10 +58,16 @@ public:
 	virtual void Destroyed() override;
 	virtual void BeginDestroy() override;
 	// Generator snapshots must have been created on a worker thread. Replacing one invalidates prior jobs.
+	// A null generator leaves the current world and its work intact.
 	void Initialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator);
 	// Copies settings on the game thread and initializes asynchronously. No work starts in BeginPlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
 	bool InitializeFromSettings(UVoxelLandWorldSettings* Settings);
+	// Initializes cave-disabled finite definitions asynchronously. The initial
+	// chunk is selected near the control-grid center and its demand bubble must fit.
+	// Enabled caves and other definitions remain rejected pending preparation.
+	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
+	bool InitializeFromWorldDefinition(UVoxelLandWorldDefinition* Definition);
 	// Explicit M4 startup. The entire requested startup radius must fit the selected mode.
 	// Admission reserves a conservative 128 MiB estimate per retained grid under
 	// voxel.M4.PrepassBudgetMiB; actual allocator/backend usage is not measured.
@@ -114,7 +121,12 @@ public:
 	int32 GetDemandedChunkCount() const;
 	bool IsChunkDemanded(FIntVector Coordinate) const;
 	bool HasWorldStateForTests() const { return State.IsValid(); }
+	bool TryInitializeWithStartupForTests(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
+		const FVoxelLandChunkKey& Startup) { return TryInitialize(MoveTemp(Generator), &Startup); }
+	bool IsExplicitChunkForTests(const FVoxelLandChunkKey& Key) const;
+	void SetFailWorkerStartForTests(bool bFail) { bFailWorkerStartForTests = bFail; }
 	void SetPresentationHookForTests(TFunction<void()>&& Hook) { PresentationHookForTests = MoveTemp(Hook); }
+	void SetShutdownHookForTests(TFunction<void()>&& Hook) { ShutdownHookForTests = MoveTemp(Hook); }
 #if WITH_EDITOR
     void SetInitReloadBarrierForTests(TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> Barrier) { InitReloadBarrierForTests = MoveTemp(Barrier); }
     void OnInitObjectsReplacedForTests(const TMap<UObject*, UObject*>& Map) { HandleInitObjectsReplaced(Map); }
@@ -143,6 +155,8 @@ public:
 	TObjectPtr<UMaterialInterface> TerrainMaterial;
 
 private:
+	bool TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
+		const FVoxelLandChunkKey* Startup = nullptr);
 	void UpdateDemand();
 	void RetireChunk(const FVoxelLandChunkKey& Key);
 	void PumpCompletions();
@@ -174,6 +188,8 @@ private:
 	FDelegateHandle WorldTearDownHandle;
 #if WITH_DEV_AUTOMATION_TESTS
 	TFunction<void()> PresentationHookForTests;
+	TFunction<void()> ShutdownHookForTests;
+	bool bFailWorkerStartForTests = false;
 #endif
 	TUniquePtr<FVoxelLandWorldState> State;
 	UPROPERTY(Transient)

@@ -5,6 +5,7 @@
 #include "Data/Enums/VoxelLandChunkClassification.h"
 #include "Data/Structs/VoxelLandChunkData.h"
 #include "Data/Structs/VoxelLandError.h"
+#include "Data/Structs/VoxelLandM5Diagnostic.h"
 #include "Data/Structs/VoxelLandProgramDraft.h"
 #include "Data/Structs/VoxelLandZoneProfile.h"
 #include "Generation/VoxelLandGeneratorSettings.h"
@@ -12,11 +13,14 @@
 #include "Data/Structs/VoxelLandM4HeightDetailConfig.h"
 
 class IVoxelLandOperator;
+class FVoxelLandM5Budget;
+class FVoxelLandM5BudgetLease;
 class FVoxelLandOperatorRegistrySnapshot;
 class FVoxelLandWorkerContext;
 class FVoxelLandM4HeightGrid;
 struct FVoxelLandM4UnlimitedConfig;
 struct FVoxelLandM4SmoothSettings;
+struct FVoxelLandM5PointCm;
 struct FVoxelLandWorkerContextImpl;
 
 // Copies and validates the draft before publishing it. Safe to share across workers.
@@ -25,16 +29,29 @@ class VOXELLANDALGO_API FVoxelLandProgram
 public:
 	static FVoxelLandError Validate(
 		const FVoxelLandProgramDraft& Draft, TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
-	static FVoxelLandError Validate(const FVoxelLandProgramDraft& Draft, const FVoxelLandOperatorRegistrySnapshot& Providers,
-        TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
+	static FVoxelLandError Validate(const FVoxelLandProgramDraft& Draft,
+		const FVoxelLandOperatorRegistrySnapshot& Providers,
+		TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
+	// Additive M5 path: rejects external providers until they have a bounded API.
+	// On failure OutProgram is unchanged; the validated program retains its memory lease.
+	static FVoxelLandM5Diagnostic ValidateMetered(const FVoxelLandProgramDraft& Draft,
+		TSharedRef<FVoxelLandM5Budget, ESPMode::ThreadSafe> Budget, TFunctionRef<bool()> IsCancelled,
+		TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
 	const FVoxelLandProgramDraft& GetData() const { return Data; }
 	uint64 GetFingerprint() const { return Fingerprint; }
 	const TArray<TSharedPtr<const IVoxelLandOperator, ESPMode::ThreadSafe>>& GetOperators() const { return Operators; }
 
 private:
+	friend class FVoxelLandGenerator;
+	static FVoxelLandError ValidateInternal(const FVoxelLandProgramDraft& Draft,
+		const FVoxelLandOperatorRegistrySnapshot& Providers, TFunctionRef<bool()> IsCancelled, bool bMetered,
+		TSharedPtr<FVoxelLandM5BudgetLease, ESPMode::ThreadSafe> Lease,
+		TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
 	FVoxelLandProgram() = default;
 	FVoxelLandProgram(const FVoxelLandProgram&) = delete;
 	FVoxelLandProgram& operator=(const FVoxelLandProgram&) = delete;
+	// Declared first so the retained allocation lease is released after Data.
+	TSharedPtr<FVoxelLandM5BudgetLease, ESPMode::ThreadSafe> M5Lease;
 	FVoxelLandProgramDraft Data;
 	TArray<TSharedPtr<const IVoxelLandOperator, ESPMode::ThreadSafe>> Operators;
 	uint64 Fingerprint = 0;
@@ -46,6 +63,23 @@ class VOXELLANDALGO_API FVoxelLandGenerator : public TSharedFromThis<FVoxelLandG
 public:
 	static FVoxelLandError Create(const FVoxelLandGeneratorSettings& Settings,
 		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Worker thread only. The program must be metered against Budget and all
+	// settings must remain immutable during the call. This admits logical setup
+	// allocations/work only; workers, native providers, input storage and allocator
+	// overhead require separate admission. Failure or cancellation preserves output.
+	static FVoxelLandM5Diagnostic CreateMetered(const FVoxelLandGeneratorSettings& Settings,
+		TSharedRef<FVoxelLandM5Budget, ESPMode::ThreadSafe> Budget, TFunctionRef<bool()> IsCancelled,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Finite M4 setup using the same metered program and generator admission.
+	// The caller independently admits the grid and retains its provenance/lease;
+	// workers, providers and allocator overhead also require separate admission.
+	// Worker thread only; failure or cancellation preserves OutGenerator. This
+	// does not certify terrain or authorize world publication.
+	static FVoxelLandM5Diagnostic CreateM4HeightFieldMetered(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig& Overhang, const FVoxelLandM4SmoothSettings& Smooth,
+		const FVoxelLandM4HeightDetailConfig& Detail, TSharedRef<FVoxelLandM5Budget, ESPMode::ThreadSafe> Budget,
+		TFunctionRef<bool()> IsCancelled, TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
 	// Transitional explicit height-field source. The VM's pure code is not run;
 	// only its optional built-in Smooth Density stage is retained. External operators and filters
 	// are not supported. Existing Create is unchanged.
@@ -75,9 +109,18 @@ public:
 	static FVoxelLandError CreateM4Unlimited(const FVoxelLandGeneratorSettings& Settings,
 		const FVoxelLandM4UnlimitedConfig& Config,
 		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Finite M4 only. MinLattice and Size describe an X-fastest LOD0 box.
+	// Caller retains output allocation admission; this call meters temporary
+	// allocations/work and requires the exact thread-affine worker. Failure
+	// and cancellation preserve OutDensity. Native provider resources are separate.
+	FVoxelLandM5Diagnostic GenerateFiniteM4Box(const FVoxelLandM5PointCm& MinLattice, const FIntVector& Size,
+		FVoxelLandWorkerContext& Worker, TSharedRef<FVoxelLandM5Budget, ESPMode::ThreadSafe> Budget,
+		TFunctionRef<bool()> IsCancelled, TArray<int16>& OutDensity) const;
 	FVoxelLandError CreateWorker(TUniquePtr<FVoxelLandWorkerContext>& OutWorker) const;
-    // Proof-only hint; chunk sampling still runs and remains authoritative.
-    EVoxelLandChunkClassification ClassifyChunkBeforeSampling(const FVoxelLandChunkKey& Key) const;
+	// Checks exact generator identity and creating thread without allocating.
+	bool OwnsWorkerOnCurrentThread(const FVoxelLandWorkerContext& Worker) const;
+	// Proof-only hint; chunk sampling still runs and remains authoritative.
+	EVoxelLandChunkClassification ClassifyChunkBeforeSampling(const FVoxelLandChunkKey& Key) const;
 	// Thread-safe read-only demand gate. M3 returns success and retains its
 	// existing scheduler validation; M4 checks padded/filter/stencil XY and Z.
 	FVoxelLandError ValidateM4ChunkDemand(const FVoxelLandChunkKey& Key) const;
@@ -109,22 +152,35 @@ public:
 	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> GetM4HeightGrid() const { return M4HeightGrid; }
 
 private:
+	static FVoxelLandM5Diagnostic CreateMeteredInternal(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig* Overhang, const FVoxelLandM4SmoothSettings* Smooth,
+		const FVoxelLandM4HeightDetailConfig* Detail, TSharedRef<FVoxelLandM5Budget, ESPMode::ThreadSafe> Budget,
+		TFunctionRef<bool()> IsCancelled, TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
 	static FVoxelLandError CreateInternal(const FVoxelLandGeneratorSettings& Settings,
 		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
 		const FVoxelLandM4OverhangConfig* Overhang,
-		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator,
+		TFunctionRef<bool()>* IsCancelled = nullptr);
 	FVoxelLandError GenerateM4Density(const FVoxelLandChunkKey& Key, int32 Axis, int32 Offset,
+		FVoxelLandWorkerContext& Worker, TArray<int16>& OutDensity, TFunctionRef<bool()> IsCancelled) const;
+	// Caller validates lattice range, thread ownership and dimensions (1..37).
+	FVoxelLandError GenerateM4DensityBox(const FVoxelLandM5PointCm& MinLattice, const FIntVector& Size,
 		FVoxelLandWorkerContext& Worker, TArray<int16>& OutDensity, TFunctionRef<bool()> IsCancelled) const;
 	FVoxelLandError ValidateM4Footprint(const FVoxelLandChunkKey& Key, int32 Axis, int32 Offset) const;
 	FVoxelLandError EvaluateToWorkerBuffer(TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker) const;
-	FVoxelLandError GenerateExpandedDensity(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker, TFunctionRef<bool()> IsCancelled) const;
-	FVoxelLandError GenerateExternalFilteredChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
-        TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled) const;
+	FVoxelLandError GenerateExpandedDensity(
+		const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker, TFunctionRef<bool()> IsCancelled) const;
+	FVoxelLandError GenerateExternalFilteredChunkCancellable(const FVoxelLandChunkKey& Key,
+		FVoxelLandWorkerContext& Worker, TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk,
+		TFunctionRef<bool()> IsCancelled) const;
 	FVoxelLandError GeneratePureChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
 		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled) const;
 	FVoxelLandGenerator() = default;
 	FVoxelLandGenerator(const FVoxelLandGenerator&) = delete;
 	FVoxelLandGenerator& operator=(const FVoxelLandGenerator&) = delete;
+	// Declared first so its admission outlives all generator-owned allocations.
+	TSharedPtr<FVoxelLandM5BudgetLease, ESPMode::ThreadSafe> M5Lease;
 	TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
 	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> M4HeightGrid;
 	TSharedPtr<const FVoxelLandM4UnlimitedConfig, ESPMode::ThreadSafe> M4Unlimited;

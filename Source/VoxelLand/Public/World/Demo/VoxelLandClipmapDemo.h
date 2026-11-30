@@ -26,8 +26,7 @@ protected:
 private:
 	UPROPERTY(EditInstanceOnly, Category = "VoxelLand|Demo",
 		meta = (DisplayName = "World Config",
-			ToolTip =
-				"Assign a VoxelLand World Config with Height Terrain and Infinite selected. Streams around the player camera in Play mode."))
+			ToolTip = "Assign a VoxelLand Height Terrain World Config. Streams around the player camera in Play mode."))
 	TObjectPtr<UVoxelLandWorldConfig> TerrainConfig;
 
 	FTimerHandle StartupTimer;
@@ -56,6 +55,7 @@ private:
 	uint64 FlightLastTicket = 0;
 	uint64 FlightDepartureTicket = 0;
 	int32 FlightLastCheckpoint = INDEX_NONE;
+	int32 FlightScreenshotCheckpoint = INDEX_NONE;
 	bool bFlightRequested = false;
 	bool bFlightReady = false;
 	bool bFlightDepartureSettled = false;

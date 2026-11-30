@@ -8,7 +8,7 @@ public class VoxelLand : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[] { "InputCore", "PhysicsCore" });
         if (Target.Type != TargetType.Server)
         {
-            PrivateDependencyModuleNames.Add("VoxelLandRender");
+            PrivateDependencyModuleNames.AddRange(new[] { "RenderCore", "VoxelLandRender" });
         }
     }
 }

@@ -5,6 +5,7 @@
 #include "Collision/Chaos/VoxelLandChaosWorld.h"
 #include "Streaming/Clipmap/VoxelLandClipmapRenderWork.h"
 #if !UE_SERVER
+#include "Streaming/Distant/VoxelLandDistantStream.h"
 #include "Rendering/Components/VoxelLandChunkComponent.h"
 #include "Rendering/Materials/VoxelLandTerrainMaterial.h"
 #endif
@@ -235,7 +236,8 @@ TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> AVoxelLandRegion::SetHeightClipma
 
 #if !UE_SERVER
 bool AVoxelLandRegion::Publish(const FIntVector& Key, const FVector& Origin,
-	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material, bool bCurtain)
+	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material, bool bCurtain,
+	UMaterialInterface* SingleSurface, uint8 SlotCount)
 {
 	check(IsInGameThread());
 	FVector LocalOrigin;
@@ -269,7 +271,7 @@ bool AVoxelLandRegion::Publish(const FIntVector& Key, const FVector& Origin,
 	{
 		FVoxelLandTerrainMaterial::SetLogicalOrigin(*Component, Origin);
 	}
-	Component->SetMaterial(0, Material);
+	Component->SetTerrainMaterials(Material, SingleSurface, SlotCount);
 	if (!Component->SetMesh(Mesh))
 	{
 		Remove(Key);
@@ -303,22 +305,23 @@ bool AVoxelLandRegion::IsChunkEffectivelyVisible(const FIntVector& Key) const
 		&& (*Component)->IsVisible();
 }
 
-void AVoxelLandRegion::SetTerrainMaterial(UMaterialInterface* Material)
+void AVoxelLandRegion::SetTerrainMaterial(
+	UMaterialInterface* Material, UMaterialInterface* SingleSurface, uint8 SlotCount)
 {
 	for (auto* Stream : {&Components, &CurtainComponents})
 	{
 		for (auto& Pair : *Stream)
 		{
-			if (Pair.Value)
+			if (UVoxelLandChunkComponent* Component = Cast<UVoxelLandChunkComponent>(Pair.Value.Get()))
 			{
-				Pair.Value->SetMaterial(0, Material);
+				Component->SetTerrainMaterials(Material, SingleSurface, SlotCount);
 			}
 		}
 	}
 }
 #else
 bool AVoxelLandRegion::Publish(const FIntVector&, const FVector&,
-	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe>, UMaterialInterface*, bool)
+	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe>, UMaterialInterface*, bool, UMaterialInterface*, uint8)
 {
 	return false;
 }
@@ -327,7 +330,7 @@ bool AVoxelLandRegion::IsChunkEffectivelyVisible(const FIntVector&) const
 {
 	return false;
 }
-void AVoxelLandRegion::SetTerrainMaterial(UMaterialInterface*) {}
+void AVoxelLandRegion::SetTerrainMaterial(UMaterialInterface*, UMaterialInterface*, uint8) {}
 #endif
 
 AVoxelLandWorld::AVoxelLandWorld()
@@ -564,6 +567,7 @@ bool AVoxelLandWorld::TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMod
 	}
 	BindWorldTearDown();
 	State = MoveTemp(Candidate);
+	ConfigureM17DistantStreaming();
 	SetActorTickEnabled(true);
 	return true;
 }
@@ -605,6 +609,9 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 		return;
 	}
 	TUniquePtr<FVoxelLandWorldState> Retired = MoveTemp(State);
+#if !UE_SERVER
+	Retired->DistantStream.Reset();
+#endif
 	TArray<TStrongObjectPtr<AVoxelLandRegion>> RetiredRegions;
 	if (bDestroyRegionActors)
 	{
@@ -794,6 +801,7 @@ void AVoxelLandWorld::SetRegionHidden(FIntVector Region, bool bRegionHidden)
 #if !UE_SERVER
 	if (State->M7Visual)
 	{
+		InvalidateDistantTerrainCoverage();
 		TArray<TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>> Changed;
 		for (const TPair<FVoxelLandChunkKey, TWeakObjectPtr<AVoxelLandRegion>>& Pair : State->M7Visual->Regions)
 		{
@@ -824,15 +832,30 @@ void AVoxelLandWorld::SetRegionHidden(FIntVector Region, bool bRegionHidden)
 
 void AVoxelLandWorld::SetTerrainMaterial(UMaterialInterface* Material)
 {
+	SetTerrainMaterials(Material, nullptr, 0);
+}
+
+void AVoxelLandWorld::SetTerrainMaterials(
+	UMaterialInterface* Material, UMaterialInterface* SingleSurface, uint8 SlotCount)
+{
 	check(IsInGameThread());
 	TerrainMaterial = Material;
+	SingleSurfaceTerrainMaterial = SingleSurface;
+	SingleSurfaceBlendMaterial = SingleSurface ? Material : nullptr;
+	TerrainMaterialSlotCount = SingleSurface ? SlotCount : 0;
+	BindDistantTerrainForeground();
 	for (AVoxelLandRegion* Region : Regions)
 	{
 		if (IsValid(Region))
 		{
-			Region->SetTerrainMaterial(Material);
+			Region->SetTerrainMaterial(Material, SingleSurface, TerrainMaterialSlotCount);
 		}
 	}
+}
+
+UMaterialInterface* AVoxelLandWorld::GetSingleSurfaceTerrainMaterial() const
+{
+	return SingleSurfaceBlendMaterial.Get() == TerrainMaterial.Get() ? SingleSurfaceTerrainMaterial.Get() : nullptr;
 }
 #if WITH_DEV_AUTOMATION_TESTS
 void AVoxelLandWorld::SetNextTestBarrier(TSharedPtr<FVoxelLandTestBarrier, ESPMode::ThreadSafe> Barrier)
@@ -970,6 +993,12 @@ void AVoxelLandWorld::UpdateDemand()
 	const double ChunkSizeCm = FVoxelLandChunkData::Cells * double(State->Generator->GetProfile().VoxelSizeCm);
 	State->bHasLocalRenderCenter =
 		VoxelLandWorldCoordinates::TryGetChunk(GlobalLocation, ChunkSizeCm, State->LocalRenderCenter);
+#if !UE_SERVER
+	if (State->DistantStream)
+	{
+		State->DistantStream->UpdateView(GlobalLocation);
+	}
+#endif
 	if (State->M7Visual)
 	{
 		UpdateM7Demand(GlobalLocation);
@@ -1272,7 +1301,7 @@ void AVoxelLandWorld::PumpCompletions()
 		}
 		const FIntVector C = Done.Job.Key.Coordinate;
 		if (!Region->Publish(C, VoxelLandMeshCoordinates::RenderOrigin(C, State->Generator->GetProfile().VoxelSizeCm),
-				Done.Mesh, TerrainMaterial))
+				Done.Mesh, TerrainMaterial, false, GetSingleSurfaceTerrainMaterial(), TerrainMaterialSlotCount))
 		{
 			Record->bFailed = true;
 			Record->bNeedsRender = true;
@@ -1487,6 +1516,13 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+#if !UE_SERVER
+	if (State->DistantStream)
+	{
+		State->DistantStream->Advance();
+		AdvanceDistantTerrainCoverage();
+	}
+#endif
 	Dispatch();
 	// Counters report the latest ticked VoxelLand world; GPU allocations and deferred
 	// releases require Unreal's renderer/RHI memory tools.

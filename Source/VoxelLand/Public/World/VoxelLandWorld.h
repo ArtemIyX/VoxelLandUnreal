@@ -27,6 +27,7 @@ class UPrimitiveComponent;
 class FVoxelLandInitializationJob;
 class FVoxelLandDemoJob;
 class UMaterialInterface;
+class IVoxelLandDistantTileSink;
 #if WITH_EDITOR
 class FPackageReloadedEvent;
 enum class EPackageReloadPhase : uint8;
@@ -52,9 +53,10 @@ public:
 	AVoxelLandRegion();
 	bool Publish(const FIntVector& Key, const FVector& Origin,
 		TSharedPtr<const struct FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh, UMaterialInterface* Material,
-		bool bCurtain = false);
+		bool bCurtain = false, UMaterialInterface* SingleSurface = nullptr, uint8 SlotCount = 0);
 	void Remove(const FIntVector& Key);
-	void SetTerrainMaterial(UMaterialInterface* Material);
+	void SetTerrainMaterial(
+		UMaterialInterface* Material, UMaterialInterface* SingleSurface = nullptr, uint8 SlotCount = 0);
 	bool IsEmpty() const { return Components.IsEmpty() && CurtainComponents.IsEmpty(); }
 	bool IsChunkEffectivelyVisible(const FIntVector& Key) const;
 	void BeginHeightClipmapStaging();
@@ -97,6 +99,13 @@ protected:
 public:
 	virtual void Destroyed() override;
 	virtual void BeginDestroy() override;
+	virtual void ApplyWorldOffset(const FVector& InOffset, bool bWorldShift) override;
+#if WITH_EDITOR
+	virtual void OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::Cook::FCookEventContext& Context) override;
+#endif
+	// The renderer binds after successful initialization. A null sink releases the distant layer.
+	[[nodiscard]] bool SetM17DistantTileSink(TSharedPtr<IVoxelLandDistantTileSink> Sink);
+	[[nodiscard]] bool HasM17DistantStreaming() const;
 	// Generator snapshots must have been created on a worker thread. Replacing one invalidates prior jobs.
 	// A null generator leaves the current world and its work intact.
 	void Initialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator);
@@ -283,6 +292,18 @@ public:
 	int32 M7PublishedLeafCount = 0;
 	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Clipmap")
 	int32 M7FallbackRefinements = 0;
+	// Distant terrain settings are captured on successful initialization.
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Distant Terrain")
+	bool bEnableM17DistantTerrain = false;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Distant Terrain", meta = (ClampMin = "1", ClampMax = "1600000"))
+	int32 M17DistantRadiusCm = 900000;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Distant Terrain", meta = (ClampMin = "3", ClampMax = "4"))
+	uint8 M17DistantRingCount = 3;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Distant Terrain", meta = (ClampMin = "0", ClampMax = "25000"))
+	int32 DistantTerrainFadeWidthCm = 7500;
+	UPROPERTY(EditAnywhere, Category = "VoxelLand|Distant Terrain")
+	TSoftObjectPtr<UMaterialInterface> DistantTerrainMaterial = TSoftObjectPtr<UMaterialInterface>(
+		FSoftObjectPath(TEXT("/VoxelLand/Materials/M_VoxelLandDistantTerrain.M_VoxelLandDistantTerrain")));
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|Demo")
 	int32 Seed = 1234;
 	UPROPERTY(EditAnywhere, Category = "VoxelLand|Demo", meta = (ClampMin = "1"))
@@ -302,6 +323,13 @@ public:
 	TObjectPtr<UMaterialInterface> TerrainMaterial;
 
 private:
+	void SetTerrainMaterials(UMaterialInterface* Material, UMaterialInterface* SingleSurface, uint8 SlotCount);
+	UMaterialInterface* GetSingleSurfaceTerrainMaterial() const;
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInterface> SingleSurfaceTerrainMaterial;
+	TWeakObjectPtr<UMaterialInterface> SingleSurfaceBlendMaterial;
+	uint8 TerrainMaterialSlotCount = 0;
+
 	bool InitializeResolvedConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk,
 		const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig);
 	bool InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk,
@@ -312,6 +340,10 @@ private:
 		const FVoxelLandChunkKey* Startup = nullptr, TArray<uint8> M6Identity = {},
 		TSharedPtr<const struct FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance = nullptr);
 	bool ConfigureClipmap(FVoxelLandWorldState& Candidate);
+	void ConfigureM17DistantStreaming();
+	void BindDistantTerrainForeground();
+	void InvalidateDistantTerrainCoverage();
+	void AdvanceDistantTerrainCoverage();
 	bool QueueStartupChunk(FVoxelLandWorldState& Candidate, const FVoxelLandChunkKey& Startup);
 	bool StartTerrainWorkers(FVoxelLandWorldState& Candidate);
 	static void StopCandidateWorkers(FVoxelLandWorldState& Candidate);

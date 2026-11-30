@@ -41,9 +41,9 @@ void AVoxelLandClipmapDemo::StartTerrain()
 	{
 		LastInitializationError = TEXT("Assign a World Config asset on the demo actor.");
 	}
-	else if (TerrainConfig->IsDirectDensity() || !TerrainConfig->IsInfinite())
+	else if (TerrainConfig->IsDirectDensity())
 	{
-		LastInitializationError = TEXT("Select Height Terrain and Infinite in World Config.");
+		LastInitializationError = TEXT("Select Height Terrain in World Config.");
 	}
 	else if (InitializeFromConfig(TerrainConfig.Get(), FIntVector::ZeroValue))
 	{

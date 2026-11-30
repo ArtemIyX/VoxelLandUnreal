@@ -17,6 +17,9 @@ struct VOXELLANDDATA_API FVoxelLandMaterialPaletteSlot
 	UPROPERTY(VisibleAnywhere, Category = "Appearance")
 	FLinearColor Tint = FLinearColor::White;
 
+	UPROPERTY(VisibleAnywhere, Category = "Bake")
+	FLinearColor DistantMacroColor = FLinearColor::Transparent;
+
 	UPROPERTY(VisibleAnywhere, Category = "Appearance")
 	float HeightBlendContrast = 0.25f;
 

@@ -5,6 +5,7 @@
 #include "Data/Meshing/VoxelLandMeshData.h"
 #include "Data/World/Streaming/VoxelLandWorldState.h"
 #include "VoxelLandClipmapRenderWork.h"
+#include "../Distant/VoxelLandDistantRenderSink.h"
 
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
@@ -142,6 +143,11 @@ bool AVoxelLandWorld::DescribeClipmapFlightCoverage(
 			FCoverage::MovingProbeCount - FCoverage::FirstEdgeProbeIndex)),
 		*FCoverage::JoinIntegers(
 			MakeArrayView(SurfaceLods.GetData() + FCoverage::MovingProbeCount, FixedProbes.Num())));
+	if (State->DistantRenderSink)
+	{
+		Out += TEXT(" ");
+		Out += State->DistantRenderSink->Describe(CameraXY, M17DistantRadiusCm);
+	}
 	LastTicket = Visual->PublishedTicket;
 	return true;
 }

@@ -144,6 +144,7 @@ FVoxelLandTerrainPresentation FVoxelLandTerrainPresentationResolver::Resolve(UOb
 		}
 	}
 	Result.Appearance.Reset();
+	Result.SingleSurfaceMaterial.Reset();
 	Result.Diagnostic = FString::Printf(TEXT("Material graph %s: %s"), *Config.MaterialGraph.ToString(), *Error);
 	Result.Material.Reset(UMaterial::GetDefaultMaterial(MD_Surface));
 	return Result;
@@ -179,6 +180,12 @@ FVoxelLandTerrainPresentation FVoxelLandTerrainPresentationResolver::ResolveSetu
 			TSharedRef<FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance =
 				MakeShared<FVoxelLandMaterialAppearance, ESPMode::ThreadSafe>();
 			Appearance->SlotCount = static_cast<uint8>(Palette->BakedSlots.Num());
+			Appearance->DistantMacroColors.Reserve(Palette->BakedSlots.Num());
+			for (const FVoxelLandMaterialPaletteSlot& Slot : Palette->BakedSlots)
+			{
+				Appearance->DistantMacroColors.Add(
+					Slot.DistantMacroColor.A > 0.0f ? Slot.DistantMacroColor : Slot.Tint);
+			}
 			Appearance->Rules.Reserve(Rules.Num());
 			for (const FVoxelLandMaterialRule& Rule : Rules)
 			{
@@ -203,18 +210,27 @@ FVoxelLandTerrainPresentation FVoxelLandTerrainPresentationResolver::ResolveSetu
 			}
 			if (Result.Diagnostic.IsEmpty())
 			{
-				if (UMaterialInstanceDynamic* Material = FVoxelLandTerrainMaterial::CreateInstance(Outer, *Palette))
+				FString RendererIssue;
+				if (UMaterialInstanceDynamic* Material =
+						FVoxelLandTerrainMaterial::CreateInstance(Outer, *Palette, &RendererIssue))
 				{
 					Material->SetScalarParameterValue(
 						FVoxelLandTerrainMaterial::AmbientOcclusionStrengthParameter, OcclusionStrength);
 					Result.Material.Reset(Material);
+					if (UMaterialInstanceDynamic* SingleSurface =
+							FVoxelLandTerrainMaterial::CreateSingleSurfaceInstance(Outer, *Palette))
+					{
+						SingleSurface->SetScalarParameterValue(
+							FVoxelLandTerrainMaterial::AmbientOcclusionStrengthParameter, OcclusionStrength);
+						Result.SingleSurfaceMaterial.Reset(SingleSurface);
+					}
 					Appearance->TerrainAmbientOcclusionStrength = OcclusionStrength;
 					Result.Appearance = Appearance;
 					Result.LayoutIdentity = Palette->LayoutIdentity;
 					return Result;
 				}
-				Result.Diagnostic =
-					FString::Printf(TEXT("Palette %s could not create its terrain material."), *PalettePath.ToString());
+				Result.Diagnostic = FString::Printf(TEXT("Palette %s could not create its terrain material. %s"),
+					*PalettePath.ToString(), *RendererIssue);
 			}
 		}
 	}

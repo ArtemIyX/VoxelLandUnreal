@@ -1,0 +1,103 @@
+#ifndef VOXELLAND_TERRAIN_HANDOFF_USH
+#define VOXELLAND_TERRAIN_HANDOFF_USH
+
+uint VoxelLandDecodeHandoffWord(float4 Packed)
+{
+	const uint4 Bytes = uint4(round(saturate(Packed) * 255.0));
+	return Bytes.x | (Bytes.y << 8) | (Bytes.z << 16) | (Bytes.w << 24);
+}
+
+float VoxelLandHandoffDither(float2 PixelPosition)
+{
+	const uint2 Pixel = uint2(PixelPosition);
+	uint Index = 0;
+	[unroll]
+	for (uint Bit = 0; Bit < 3; ++Bit)
+	{
+		const uint2 Pair = (Pixel >> Bit) & 1u;
+		const uint Digit = ((Pair.x ^ Pair.y) << 1) | Pair.y;
+		Index = (Index << 2) | Digit;
+	}
+	return (float(Index) + 0.5) * (1.0 / 64.0);
+}
+
+float VoxelLandHandoffOpacity(Texture2D Mask, FDFVector3 WorldPosition, float2 PixelPosition, bool IsForeground)
+{
+#if SHADOW_DEPTH_SHADER
+	// The distant grid does not cast shadows. Preserve the foreground caster.
+	return 1.0;
+#else
+	uint Width;
+	uint Height;
+	Mask.GetDimensions(Width, Height);
+	[branch]
+	if (Width < 5 || Height < 2)
+	{
+		return 1.0;
+	}
+
+	const uint CellSize = VoxelLandDecodeHandoffWord(Mask.Load(int3(2, 0, 0)));
+	[branch]
+	if (CellSize == 0)
+	{
+		return 1.0;
+	}
+
+	const int3 Origin = int3(asint(VoxelLandDecodeHandoffWord(Mask.Load(int3(0, 0, 0)))),
+		asint(VoxelLandDecodeHandoffWord(Mask.Load(int3(1, 0, 0)))),
+		asint(VoxelLandDecodeHandoffWord(Mask.Load(int3(3, 0, 0)))));
+	// Preserve every origin bit before subtracting the local-world page anchor.
+	const int3 High = Origin & ~65535;
+	const int3 Low = Origin - High;
+	const FDFVector3 Anchor = MakeDFVector3(float3(High), float3(Low));
+	const float3 RelativePosition = DFDemote(DFSubtract(WorldPosition, Anchor));
+	const float2 PagePosition = RelativePosition.xy / float(CellSize);
+	[branch]
+	if (!all(PagePosition >= 0.0) || !all(PagePosition < float2(Width, Height - 1)))
+	{
+		return 1.0;
+	}
+
+	const int2 Cell = int2(floor(PagePosition)) + int2(0, 1);
+	const float4 Coverage = Mask.Load(int3(Cell, 0));
+	[branch]
+	if (Coverage.b < 0.5 || Coverage.a < 0.5)
+	{
+		return 1.0;
+	}
+
+	if ((IsForeground && Coverage.r >= 1.0) || (!IsForeground && Coverage.r <= 0.0)
+		|| IsOrthoProjection(ResolvedView))
+	{
+		return 1.0;
+	}
+
+	// Require the entire near/far height interval to project through the same
+	// proven cell. A grazing ray can cross many cells between the two surfaces.
+	const float TopZ = float(asint(VoxelLandDecodeHandoffWord(Mask.Load(int3(4, 0, 0)))) - Origin.z);
+	const float3 TowardCamera = DFDemote(DFSubtract(ResolvedView.WorldCameraOrigin, WorldPosition));
+	[branch]
+	if (TowardCamera.z <= 0.0 || RelativePosition.z + TowardCamera.z <= TopZ
+		|| RelativePosition.z < 0.0 || RelativePosition.z > TopZ)
+	{
+		return 1.0;
+	}
+	const float2 Slope = TowardCamera.xy / (TowardCamera.z * float(CellSize));
+	const float2 Fraction = frac(PagePosition);
+	const float2 BottomHit = Fraction - RelativePosition.z * Slope;
+	const float2 TopHit = Fraction + (TopZ - RelativePosition.z) * Slope;
+	const float Guard = 0.01;
+	[branch]
+	if (!all(min(BottomHit, TopHit) > Guard) || !all(max(BottomHit, TopHit) < 1.0 - Guard))
+	{
+		return 1.0;
+	}
+
+	// With both intersections proved in this cell, the same pixel threshold
+	// selects exactly one layer. Unproved rays retain both depth-tested surfaces.
+	const bool ForegroundOwnsPixel = VoxelLandHandoffDither(PixelPosition) < Coverage.r;
+	return IsForeground == ForegroundOwnsPixel ? 1.0 : 0.0;
+#endif
+}
+
+#endif

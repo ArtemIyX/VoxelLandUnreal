@@ -1,5 +1,10 @@
 #include "World/VoxelLandWorld.h"
 
+#include "Collision/Chaos/VoxelLandChaosCookProvider.h"
+#if !UE_SERVER
+#include "Streaming/Distant/VoxelLandDistantStream.h"
+#endif
+
 #include "Data/Meshing/VoxelLandMaterialAppearance.h"
 #include "Data/Meshing/VoxelLandWorldSignalSnapshot.h"
 #include "Data/Terrain/Worlds/VoxelLandWorldConfig.h"
@@ -32,7 +37,8 @@ bool AVoxelLandWorld::SetMaterialWorldSignals(
 			Error = TEXT("The world changed while material signals were being resolved.");
 			return false;
 		}
-		if (Replacement.SourceIdentity != ActiveMaterialSourceIdentity || Replacement.LayoutIdentity != ActiveMaterialLayout)
+		if (Replacement.SourceIdentity != ActiveMaterialSourceIdentity
+			|| Replacement.LayoutIdentity != ActiveMaterialLayout)
 		{
 			Error = TEXT("Terrain or palette settings changed. Reinitialize before replacing material signals.");
 			return false;
@@ -48,6 +54,12 @@ bool AVoxelLandWorld::SetMaterialWorldSignals(
 
 		MaterialWorldSignals = MoveTemp(Signals);
 		State->Appearance = Replacement.Appearance;
+#if !UE_SERVER
+		if (State->DistantStream)
+		{
+			State->DistantStream->SetAppearance(State->Appearance);
+		}
+#endif
 		if (VoxelLandWorldPrivate::FM7VisualState* Visual = State->M7Visual.Get())
 		{
 			if (Visual->Cancel)

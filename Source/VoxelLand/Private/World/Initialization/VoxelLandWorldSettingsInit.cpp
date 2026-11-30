@@ -15,6 +15,7 @@
 #include "Data/World/Streaming/VoxelLandReloadTestBarrier.h"
 #endif
 #include "Data/Assets/Materials/VoxelLandMaterialSetup.h"
+#include "Data/Meshing/VoxelLandMaterialAppearance.h"
 #include "Data/World/Presentation/VoxelLandTerrainPresentation.h"
 #include "Data/Assets/Worlds/VoxelLandFiniteWorld.h"
 #include "Data/World/Configuration/VoxelLandFiniteWorldSnapshot.h"
@@ -2180,7 +2181,8 @@ void AVoxelLandWorld::PollInitialization()
 	}
 	if (Presentation.IsSet())
 	{
-		SetTerrainMaterial(Presentation->Material.Get());
+		SetTerrainMaterials(Presentation->Material.Get(), Presentation->SingleSurfaceMaterial.Get(),
+			Presentation->Appearance ? Presentation->Appearance->SlotCount : 0);
 #if !UE_SERVER
 		MaterialWorldConfig = MaterialConfig.Get();
 		ActiveMaterialLayout = Presentation->LayoutIdentity;

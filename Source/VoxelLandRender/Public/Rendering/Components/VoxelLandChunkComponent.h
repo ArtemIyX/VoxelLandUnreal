@@ -33,12 +33,19 @@ public:
 	virtual int32 GetNumMaterials() const override { return 1; }
 	virtual UMaterialInterface* GetMaterial(int32 ElementIndex) const override;
 	virtual void SetMaterial(int32 ElementIndex, UMaterialInterface* Material) override;
+	void SetTerrainMaterials(UMaterialInterface* Material, UMaterialInterface* SingleSurface, uint8 SlotCount);
 	virtual void GetUsedMaterials(
 		TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials = false) const override;
 
 private:
+	void UpdateSingleSurfaceSlot();
+
 	UPROPERTY()
 	TObjectPtr<UMaterialInterface> TerrainMaterial;
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> SingleSurfaceMaterial;
+	uint8 MaterialSlotCount = 0;
+	int32 SingleSurfaceSlot = INDEX_NONE;
 	TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh;
 	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> ClipmapVisibilityState;
 #if WITH_EDITOR

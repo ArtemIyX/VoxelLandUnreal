@@ -1,6 +1,7 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
+#include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/AutomationTest.h"
@@ -49,29 +50,54 @@ bool FVoxelLandTerrainMaterialCookedProbe::RunTest(const FString& Parameters)
 
 	const UVoxelLandMaterialPalette* Palette = LoadObject<UVoxelLandMaterialPalette>(
 		nullptr, TEXT("/Game/VoxelLandMaterialVerification/DA_Palette_AllSlots.DA_Palette_AllSlots"));
+	const UVoxelLandMaterialPalette* Hundred = LoadObject<UVoxelLandMaterialPalette>(
+		nullptr, TEXT("/Game/VoxelLandMaterialVerification/DA_Palette_100Slots.DA_Palette_100Slots"));
 	const UVoxelLandMaterialPalette* Demo = LoadObject<UVoxelLandMaterialPalette>(
 		nullptr, TEXT("/VoxelLand/Examples/TerrainMaterials/DA_Palette_MeadowSlate.DA_Palette_MeadowSlate"));
-	if (!TestNotNull(TEXT("Cooked 32-slot palette loads"), Palette)
+	if (!TestNotNull(TEXT("Cooked 128-slot palette loads"), Palette)
+		|| !TestNotNull(TEXT("Cooked 100-slot palette loads"), Hundred)
 		|| !TestNotNull(TEXT("Cooked example palette loads"), Demo))
 	{
 		return false;
 	}
-	TestTrue(TEXT("Both palettes load from cooked packages"),
+	TestTrue(TEXT("Palettes load from cooked packages"),
 		Palette->GetOutermost()->HasAnyPackageFlags(PKG_FilterEditorOnly)
+			&& Hundred->GetOutermost()->HasAnyPackageFlags(PKG_FilterEditorOnly)
 			&& Demo->GetOutermost()->HasAnyPackageFlags(PKG_FilterEditorOnly));
-	TestTrue(TEXT("Cook strips both palettes' source surface definitions"),
-		Palette->Surfaces.IsEmpty() && Demo->Surfaces.IsEmpty());
-	TestEqual(TEXT("All 32 slots survive cook"), Palette->BakedSlots.Num(), UVoxelLandMaterialPalette::MaxSlots);
+	TestTrue(TEXT("Cook strips the palettes' source surface definitions"),
+		Palette->Surfaces.IsEmpty() && Hundred->Surfaces.IsEmpty() && Demo->Surfaces.IsEmpty());
+	TestEqual(TEXT("All 128 slots survive cook"), Palette->BakedSlots.Num(), UVoxelLandMaterialPalette::MaxSlots);
+	TestEqual(TEXT("All 100 slots survive cook"), Hundred->BakedSlots.Num(), 100);
 	FText Error;
-	if (!Palette->ValidateBake(Error) || !Demo->ValidateBake(Error))
+	if (!Palette->ValidateBake(Error) || !Hundred->ValidateBake(Error) || !Demo->ValidateBake(Error))
 	{
 		AddError(FString::Printf(TEXT("Cooked palette validation failed. %s"), *Error.ToString()));
 		return false;
 	}
-	TestTrue(TEXT("The fixture and example share one cooked terrain master"),
-		Palette->MasterMaterial.Get() == Demo->MasterMaterial.Get()
-			&& Palette->MasterMaterial->GetOutermost()->HasAnyPackageFlags(PKG_FilterEditorOnly));
+	TestEqual(TEXT("The fixture uses the indexed bake version"), Palette->BakeVersion,
+		UVoxelLandMaterialPalette::CurrentBakeVersion);
+	TestTrue(TEXT("The cooked 100-slot palette has both draw variants"), Hundred->HasSingleSurfaceBake());
+	TestTrue(TEXT("The cooked 128-slot palette has both draw variants"), Palette->HasSingleSurfaceBake());
+	TestTrue(TEXT("The indexed terrain master survives in the palette package"),
+		Palette->MasterMaterial->GetOutermost() == Palette->GetOutermost());
+	if (!TestNotNull(TEXT("Cooked indexed slot lookup"), Palette->SlotMetadata.Get()))
+	{
+		return false;
+	}
+	const UTexture2D& Metadata = *Palette->SlotMetadata;
+	TestFalse(TEXT("Cook strips metadata source art"), Metadata.Source.IsValid());
+	TestEqual(TEXT("The indexed lookup keeps its pixel format"), Metadata.GetPixelFormat(), PF_A32B32G32R32F);
+	TestEqual(TEXT("The indexed lookup keeps one mip"), Metadata.GetNumMips(), 1);
+	TestEqual(
+		TEXT("The indexed lookup keeps all slot columns"), Metadata.GetSizeX(), UVoxelLandMaterialPalette::MaxSlots);
+	TestEqual(TEXT("The indexed lookup keeps both metadata rows"), Metadata.GetSizeY(),
+		FVoxelLandMaterialPaletteLimits::MetadataRows);
 
+	for (const UTexture2DArray* Array :
+		{Hundred->BaseColorArray.Get(), Hundred->NormalArray.Get(), Hundred->ORMHArray.Get()})
+	{
+		TestEqual(TEXT("The 100-slot bake retains all slices"), Array->GetArraySize(), 100);
+	}
 	const UTexture2DArray* Arrays[] = {Palette->BaseColorArray, Palette->NormalArray, Palette->ORMHArray};
 	const EPixelFormat Formats[] = {PF_BC7, PF_BC5, PF_BC7};
 	uint64 AllBytes = 0;
@@ -96,7 +122,8 @@ bool FVoxelLandTerrainMaterialCookedProbe::RunTest(const FString& Parameters)
 		AddInfo(FString::Printf(TEXT("%s cooked texture is %d x %d, %d slices, %d mips, %llu mip payload bytes."),
 			*Array.GetName(), Array.GetSizeX(), Array.GetSizeY(), Array.GetArraySize(), Array.GetNumMips(), Bytes));
 	}
-	AddInfo(FString::Printf(TEXT("Cooked 32-slot palette contains %llu bytes of compressed mip payload."), AllBytes));
+	AddInfo(FString::Printf(
+		TEXT("Cooked 128-slot palette contains %llu bytes of compressed array mip payload."), AllBytes));
 	TestTrue(TEXT("Cooked palette contains texture mip payloads"), AllBytes > 0);
 	return true;
 }

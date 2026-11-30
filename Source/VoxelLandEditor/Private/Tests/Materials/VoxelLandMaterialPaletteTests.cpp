@@ -5,9 +5,14 @@
 #include "Data/Assets/Materials/VoxelLandMaterialSetup.h"
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
 #include "Materials/VoxelLandMaterialPaletteBaker.h"
+#include "MaterialShared.h"
+#include "Materials/Material.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/App.h"
+#include "RHI.h"
+#include "ShaderCompiler.h"
 
 class FVoxelLandMaterialPaletteFixture final
 {
@@ -29,12 +34,12 @@ public:
 		return Texture;
 	}
 
-	[[nodiscard]] static UVoxelLandSurfaceMaterial* MakeSurface(const FColor Color)
+	[[nodiscard]] static UVoxelLandSurfaceMaterial* MakeSurface(const FColor Color, const int32 SourceExtent = Extent)
 	{
 		UVoxelLandSurfaceMaterial* Surface = NewObject<UVoxelLandSurfaceMaterial>();
-		Surface->BaseColor = MakeSource(Color, true);
-		Surface->Normal = MakeSource(FColor(128, 128, 255), false);
-		Surface->ORMH = MakeSource(FColor(255, 128, 0, Height), false);
+		Surface->BaseColor = MakeSource(Color, true, SourceExtent);
+		Surface->Normal = MakeSource(FColor(128, 128, 255), false, SourceExtent);
+		Surface->ORMH = MakeSource(FColor(255, 128, 0, Height), false, SourceExtent);
 		return Surface;
 	}
 
@@ -76,7 +81,39 @@ bool FVoxelLandMaterialPaletteBakeTest::RunTest(const FString&)
 		return false;
 	}
 	TestTrue(TEXT("Published resources validate"), Palette->ValidateBake(Error));
+	TestTrue(TEXT("New indexed bake has a matching single-surface master"), Palette->HasSingleSurfaceBake());
 	TestFalse(TEXT("New bake is current"), Palette->IsBakeStale());
+	if (FApp::CanEverRender() && !GUsingNullRHI)
+	{
+		for (UMaterialInterface* Master : {Palette->MasterMaterial.Get(), Palette->SingleSurfaceMaster.Get()})
+		{
+			if (Master)
+			{
+				Master->GetMaterial()->CacheShaders(EMaterialShaderPrecompileMode::Default);
+			}
+		}
+		if (GShaderCompilingManager)
+		{
+			GShaderCompilingManager->FinishAllCompilation();
+		}
+		for (UMaterialInterface* Master : {Palette->MasterMaterial.Get(), Palette->SingleSurfaceMaster.Get()})
+		{
+			const FMaterialResource* Resource =
+				Master ? Master->GetMaterial()->GetMaterialResource(GMaxRHIShaderPlatform) : nullptr;
+			if (TestNotNull(TEXT("Baked variant has an active shader resource"), Resource))
+			{
+				for (const FString& ShaderError : Resource->GetCompileErrors())
+				{
+					AddError(ShaderError);
+				}
+				TestTrue(
+					TEXT("The active variant's shader map is complete"), Resource->IsGameThreadShaderMapComplete());
+			}
+		}
+	}
+	TestTrue(TEXT("A new bake emits masked blend and single-surface masters"),
+		Palette->MasterMaterial && Palette->MasterMaterial->GetBlendMode() == BLEND_Masked
+			&& Palette->SingleSurfaceMaster && Palette->SingleSurfaceMaster->GetBlendMode() == BLEND_Masked);
 	TestEqual(TEXT("Slot zero is the first surface"), Palette->BakedSlots[0].SurfaceId, First->SurfaceId);
 	TestTrue(TEXT("Albedo slices follow ordered IDs"),
 		FVoxelLandMaterialPaletteFixture::SliceStartsWith(
@@ -96,6 +133,10 @@ bool FVoxelLandMaterialPaletteBakeTest::RunTest(const FString&)
 
 	const FGuid InitialLayout = Palette->LayoutIdentity;
 	const FGuid InitialShading = Palette->ShadingIdentity;
+	TestTrue(TEXT("Rebaking the same shader pair and inputs succeeds"),
+		FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
+	TestEqual(TEXT("The same shader contract and inputs reproduce shading identity"), Palette->ShadingIdentity,
+		InitialShading);
 	First->TilePeriodCm *= 2.0;
 	TestTrue(TEXT("Changing surface metadata requires rebaking"), Palette->IsBakeStale());
 	TestTrue(TEXT("Last successful bake remains valid while stale"), Palette->ValidateBake(Error));
@@ -134,24 +175,55 @@ bool FVoxelLandMaterialPaletteRejectionTest::RunTest(const FString&)
 	{
 		Palette->Surfaces.Add(DuplicateObject<UVoxelLandSurfaceMaterial>(Surface, GetTransientPackage()));
 	}
-	if (!TestTrue(TEXT("A full palette bakes"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error)))
+	UVoxelLandSurfaceMaterial* Last = Palette->Surfaces.Last();
+	Last->Tint = FLinearColor(0.125f, 0.25f, 0.75f);
+	Last->TilePeriodCm = 480.0;
+	Last->HeightBlendContrast = 0.625f;
+	if (!TestTrue(TEXT("A full 128-slot palette bakes"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error)))
 	{
 		AddError(Error.ToString());
 		return false;
 	}
 	const UTexture2DArray* InitialORMH = Palette->ORMHArray;
+	const UMaterialInterface* InitialSingleSurface = Palette->SingleSurfaceMaster;
+	UTexture2D* InitialMetadata = Palette->SlotMetadata;
+	if (TestNotNull(TEXT("Indexed palette has baked slot metadata"), InitialMetadata))
+	{
+		const FTextureSource::FMipLock Mip(FTextureSource::ELockState::ReadOnly, &InitialMetadata->Source, 0);
+		const FLinearColor* Texels = Mip.IsValid() ? static_cast<const FLinearColor*>(Mip.GetRawData()) : nullptr;
+		if (TestNotNull(TEXT("Metadata source contains texels"), Texels))
+		{
+			const int32 HighSlot = UVoxelLandMaterialPalette::MaxSlots - 1;
+			TestEqual(TEXT("Slot 127 stores its own RGB and contrast"), Texels[HighSlot],
+				FLinearColor(Last->Tint.R, Last->Tint.G, Last->Tint.B, Last->HeightBlendContrast));
+			TestEqual(TEXT("Slot 127 stores its own tile period"),
+				Texels[UVoxelLandMaterialPalette::MaxSlots + HighSlot].R, static_cast<float>(Last->TilePeriodCm));
+		}
+	}
 	const FGuid InitialLayout = Palette->LayoutIdentity;
 	TestEqual(TEXT("Last slot is represented in source array"), Palette->ORMHArray->Source.GetNumSlices(),
 		UVoxelLandMaterialPalette::MaxSlots);
 
 	Palette->Surfaces.Add(Surface);
-	TestFalse(TEXT("Slot 33 is rejected"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
+	TestFalse(TEXT("Slot 129 is rejected"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
 	Palette->Surfaces.Pop();
-	UVoxelLandSurfaceMaterial* Last = Palette->Surfaces.Last();
 	const FGuid OriginalId = Last->SurfaceId;
 	Last->SurfaceId = Palette->Surfaces[0]->SurfaceId;
 	TestFalse(TEXT("Repeated surface IDs are rejected"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
 	Last->SurfaceId = OriginalId;
+
+	const int32 CurrentAppearanceVersion = Palette->DerivedAppearanceVersion;
+	Palette->DerivedAppearanceVersion = 0;
+	TestTrue(TEXT("An older indexed bake needs new horizon data"), Palette->IsBakeStale());
+	TestTrue(TEXT("The older indexed bake still renders"), Palette->ValidateBake(Error));
+	Palette->DerivedAppearanceVersion = CurrentAppearanceVersion;
+
+	UTexture2D* OriginalAlbedo = Last->BaseColor;
+	Last->BaseColor = NewObject<UTexture2D>(Last);
+	Last->BaseColor->Source.Init(OriginalAlbedo->Source.GetSizeX(), OriginalAlbedo->Source.GetSizeY(), 1, 1, TSF_G8);
+	TestFalse(TEXT("A non-first incompatible albedo is rejected before macro sampling"),
+		FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
+	Last->BaseColor = OriginalAlbedo;
 
 	UTexture2D* OriginalNormal = Last->Normal;
 	Last->Normal = FVoxelLandMaterialPaletteFixture::MakeSource(FColor(128, 128, 255), false, 8);
@@ -164,7 +236,9 @@ bool FVoxelLandMaterialPaletteRejectionTest::RunTest(const FString&)
 		TEXT("Unconfirmed opaque blend height is rejected"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
 	TestTrue(TEXT("Missing blend height identifies ORMH"), Error.ToString().Contains(TEXT("ORMH")));
 	TestTrue(TEXT("Rejected bake retains the prior resources and layout"),
-		Palette->ORMHArray == InitialORMH && Palette->LayoutIdentity == InitialLayout && Palette->ValidateBake(Error));
+		Palette->ORMHArray == InitialORMH && Palette->SlotMetadata == InitialMetadata
+			&& Palette->SingleSurfaceMaster == InitialSingleSurface && Palette->HasSingleSurfaceBake()
+			&& Palette->LayoutIdentity == InitialLayout && Palette->ValidateBake(Error));
 
 	Last->bAllowOpaqueBlendHeight = true;
 	TestTrue(TEXT("Explicit constant full height is supported"), FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error));
@@ -176,7 +250,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandMaterialPaletteSourceBudgetTest, "Vox
 
 bool FVoxelLandMaterialPaletteSourceBudgetTest::RunTest(const FString&)
 {
-	constexpr int32 MaxSlots = UVoxelLandMaterialPalette::MaxSlots;
+	constexpr int32 MaxSlots = FVoxelLandMaterialPaletteLimits::LegacySlots;
 	constexpr int32 ArrayCount = 3;
 	constexpr int64 ReferenceExtent = 1024;
 	constexpr int64 OversizedExtent = 2048;
@@ -206,6 +280,28 @@ bool FVoxelLandMaterialPaletteSourceBudgetTest::RunTest(const FString&)
 	TestFalse(TEXT("Two individually valid arrays can exceed the combined limit"),
 		FVoxelLandMaterialArrayBaker::TryAddSourceBytes(OversizedBytes, HalfSlots, UsedBytes));
 	TestEqual(TEXT("Rejection retains the first array's budget"), UsedBytes, OversizedBytes * HalfSlots);
+
+	const struct
+	{
+		int32 SlotCount;
+		int32 Extent;
+	} ExactBudgetPalettes[] = {{MaxSlots, 1024}, {FVoxelLandMaterialPaletteLimits::MaxSlots, 512}};
+	for (const auto& Fixture : ExactBudgetPalettes)
+	{
+		UVoxelLandMaterialPalette* Palette = NewObject<UVoxelLandMaterialPalette>();
+		UVoxelLandSurfaceMaterial* Source =
+			FVoxelLandMaterialPaletteFixture::MakeSurface(FColor::White, Fixture.Extent);
+		// Source budget validation only inspects the first definition and the number of slices.
+		Palette->Surfaces.Init(Source, Fixture.SlotCount);
+		FText Error;
+		if (!TestTrue(
+				FString::Printf(TEXT("Preflight accepts %d slots with %d-square sources at the existing array cap"),
+					Fixture.SlotCount, Fixture.Extent),
+				FVoxelLandMaterialArrayBaker::ValidateSourceBudget(*Palette, Error)))
+		{
+			AddError(Error.ToString());
+		}
+	}
 	return true;
 }
 

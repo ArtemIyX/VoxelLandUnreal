@@ -1,5 +1,6 @@
 #include "Graph/Compilation/VoxelLandMaterialGraphProgram.h"
 
+#include "Data/Assets/Materials/VoxelLandMaterialPaletteLimits.h"
 #include "Data/Graph/Schema/VoxelLandBuiltinCatalog.h"
 #include "Data/Graph/Schema/VoxelLandGraphDiagnostic.h"
 #include "Data/Graph/Sources/VoxelLandGraphSnapshot.h"
@@ -321,9 +322,10 @@ bool FVoxelLandMaterialGraphProgram::Compile(const FVoxelLandGraphSnapshot& Sour
 {
 	Error.Reset();
 	if (Source.SourceVersion != 1 || Source.GraphRole != EVoxelLandGraphRole::Material || Palette.IsEmpty()
-		|| Palette.Num() > 32 || Source.Nodes.Num() > MaxInstructions)
+		|| Palette.Num() > FVoxelLandMaterialPaletteLimits::MaxSlots || Source.Nodes.Num() > MaxInstructions)
 	{
-		Error = TEXT("Expected a supported Material graph and a palette with 1 to 32 slots.");
+		Error = FString::Printf(TEXT("Expected a supported Material graph and a palette with 1 to %d slots."),
+			FVoxelLandMaterialPaletteLimits::MaxSlots);
 		return false;
 	}
 	FVoxelLandGraphSnapshot Expanded;

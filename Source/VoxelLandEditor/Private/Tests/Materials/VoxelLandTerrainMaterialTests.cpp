@@ -119,6 +119,67 @@ bool FVoxelLandTerrainLogicalOriginTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandSingleSurfaceDrawTest, "VoxelLand.Materials.SingleSurfaceDraw",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelLandSingleSurfaceDrawTest::RunTest(const FString&)
+{
+	UMaterialInterface* Blend = UMaterial::GetDefaultMaterial(MD_Surface);
+	UMaterialInterface* Single = UMaterialInstanceDynamic::Create(Blend, GetTransientPackage());
+	UVoxelLandChunkComponent* Terrain = NewObject<UVoxelLandChunkComponent>();
+	UVoxelLandChunkComponent* Curtain = NewObject<UVoxelLandChunkComponent>();
+	Terrain->SetTerrainMaterials(Blend, Single, 128);
+	Curtain->SetTerrainMaterials(Blend, Single, 128);
+	auto Uniform = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>();
+	FVoxelLandMeshVertex A, B, C;
+	B.Position.X = 1.0f;
+	C.Position.Y = 1.0f;
+	Uniform->Vertices = {A, B, C, A, B, C};
+	Uniform->Indices = {0, 1, 2};
+	Uniform->Bounds += A.Position;
+	Uniform->Bounds += B.Position;
+	Uniform->Bounds += C.Position;
+	FVoxelLandMaterialBlend Pure;
+	Pure.Slots[0] = 127;
+	Pure.Slots[1] = 43;
+	Pure.Weights[0] = FVoxelLandMaterialBlend::WeightSum;
+	FVoxelLandMaterialBlend Other = Pure;
+	Other.Slots[0] = 32;
+	Uniform->MaterialBlend = {Pure, Pure, Pure, Other, Other, Other};
+	TestTrue(TEXT("A draw with one referenced full-weight slot publishes"), Terrain->SetMesh(Uniform));
+	TestEqual(TEXT("Unused vertices and zero weights do not disqualify the draw"), Terrain->GetMaterial(0), Single);
+	const int32 SlotIndex = FVoxelLandTerrainMaterial::SingleSurfaceSlotIndex;
+	const TArray<float>& PrimitiveData = Terrain->GetCustomPrimitiveData().Data;
+	if (TestTrue(TEXT("The runtime slot is written to primitive data"), PrimitiveData.IsValidIndex(SlotIndex)))
+	{
+		TestEqual(TEXT("The single-surface draw uses slot 127"), PrimitiveData[SlotIndex], 127.0f);
+	}
+
+	auto UniformCurtain = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>(*Uniform);
+	UniformCurtain->Indices = {3, 4, 5};
+	TestTrue(TEXT("A separate curtain draw publishes"), Curtain->SetMesh(UniformCurtain));
+	TestEqual(TEXT("Separate slots share the same single-surface material"), Curtain->GetMaterial(0), Single);
+
+	auto WithTransition = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>(*Uniform);
+	WithTransition->Indices.Append({3, 4, 5});
+	TestTrue(TEXT("The completed draw includes its transition triangle"), Terrain->SetMesh(WithTransition));
+	TestEqual(TEXT("Different full-weight slots per triangle require the blend"), Terrain->GetMaterial(0), Blend);
+	TestEqual(TEXT("Separate curtain eligibility stays independent"), Curtain->GetMaterial(0), Single);
+
+	auto Mixed = MakeShared<FVoxelLandMeshData, ESPMode::ThreadSafe>(*Uniform);
+	Mixed->MaterialBlend[1].Weights[0] = 200;
+	Mixed->MaterialBlend[1].Weights[1] = 55;
+	TestTrue(TEXT("A mixed triangle publishes"), Curtain->SetMesh(Mixed));
+	TestEqual(TEXT("A second nonzero contribution requires the blend"), Curtain->GetMaterial(0), Blend);
+
+	Terrain->SetTerrainMaterials(Blend, Single, 64);
+	TestTrue(TEXT("The same uniform geometry can be republished"), Terrain->SetMesh(Uniform));
+	TestEqual(TEXT("A slot outside the material pair range falls back to blend"), Terrain->GetMaterial(0), Blend);
+	Terrain->SetMaterial(0, Blend);
+	TestEqual(TEXT("An unpaired material stays on the blend path"), Terrain->GetMaterial(0), Blend);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandTerrainMaterialCreateMasterTest, "VoxelLand.Materials.CreateMaster",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 

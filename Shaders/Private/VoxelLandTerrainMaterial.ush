@@ -157,14 +157,8 @@ FVoxelLandMaterialLayer VoxelLandReadLayer(Texture2DArray ColorArray, SamplerSta
 	return Layer;
 }
 
-float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSampler, Texture2DArray NormalArray,
-	SamplerState NormalSampler, Texture2DArray ORMHArray, SamplerState ORMHSampler, float4 SlotIds, float4 Weights,
-	float3 LocalPosition, float3 OriginHigh, float3 OriginLow, float3 SurfaceNormal, float3 ViewPosition,
-	float FarDistanceCm, float DebugMode, float AmbientVisibility, float AmbientOcclusionStrength,
-	const float4 SlotTintContrast[32], const float4 PackedPeriods[8],
-	out float3 WorldNormal, out float AO, out float Roughness, out float Metallic)
+void VoxelLandPreparePaletteLayers(inout uint4 Slots, inout float4 Weights)
 {
-	uint4 Slots = (uint4)round(clamp(SlotIds, 0.0, 31.0));
 	Weights = max(Weights, 0.0);
 	VoxelLandRankLayers(Slots, Weights);
 	if (Weights.x <= 0.0)
@@ -172,7 +166,15 @@ float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSample
 		Slots.x = 0;
 		Weights.x = 1.0;
 	}
+}
 
+float3 VoxelLandShadeTerrainResolved(Texture2DArray ColorArray, SamplerState ColorSampler, Texture2DArray NormalArray,
+	SamplerState NormalSampler, Texture2DArray ORMHArray, SamplerState ORMHSampler, uint4 Slots, float4 Weights,
+	float3 LocalPosition, float3 OriginHigh, float3 OriginLow, float3 SurfaceNormal, float3 ViewPosition,
+	float FarDistanceCm, float DebugMode, float AmbientVisibility, float AmbientOcclusionStrength,
+	const float4 LayerTintContrast[4], float4 LayerPeriods,
+	out float3 WorldNormal, out float AO, out float Roughness, out float Metallic)
+{
 	const float LengthSquared = dot(SurfaceNormal, SurfaceNormal);
 	SurfaceNormal = LengthSquared > 0.0001 ? SurfaceNormal * rsqrt(LengthSquared) : float3(0, 0, 1);
 	const FVoxelLandMaterialAxes Axes = VoxelLandSelectProjections(SurfaceNormal);
@@ -206,14 +208,14 @@ float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSample
 			return frac(float(Slots.x + 1) * float3(0.618034, 0.414214, 0.732051));
 		}
 
-		return VoxelLandWrapPosition(Position, VoxelLandSlotPeriod(PackedPeriods, Slots.x));
+		return VoxelLandWrapPosition(Position, LayerPeriods.x);
 	}
 
 	// A layer reaches zero contribution before it can swap with a discarded one. In a full tie,
 	// use the continuous weighted tint instead of trying to choose a sample from the tied set.
 	const float SourceWeightSum = Weights.x + Weights.y + Weights.z + Weights.w;
-	const float3 WeightedTint = (SlotTintContrast[Slots.x].rgb * Weights.x + SlotTintContrast[Slots.y].rgb * Weights.y
-		+ SlotTintContrast[Slots.z].rgb * Weights.z + SlotTintContrast[Slots.w].rgb * Weights.w) / SourceWeightSum;
+	const float3 WeightedTint = (LayerTintContrast[0].rgb * Weights.x + LayerTintContrast[1].rgb * Weights.y
+		+ LayerTintContrast[2].rgb * Weights.z + LayerTintContrast[3].rgb * Weights.w) / SourceWeightSum;
 	const float3 NeutralAlbedo = VoxelLandNeutralAlbedo(WeightedTint);
 	const float TieBlendWidth = 0.08 * SourceWeightSum;
 	// The near path uses some of the same samples to fade to these far weights before the branch.
@@ -239,14 +241,14 @@ float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSample
 				continue;
 			}
 			const uint Slot = Slots[LayerIndex];
-			const float Period = VoxelLandSlotPeriod(PackedPeriods, Slot);
+			const float Period = LayerPeriods[LayerIndex];
 			const float3 Phase = VoxelLandWrapPosition(Position, Period);
 			const FVoxelLandMaterialProjection A = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
 				Axes.Indices.x, Axes.Signs.x);
 			const FVoxelLandMaterialProjection B = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
 				Axes.Indices.y, Axes.Signs.y);
 			Color += FarWeights[LayerIndex] * VoxelLandLayerColor(ColorArray, ColorSampler, A, B, Axes, Slot,
-				SlotTintContrast[Slot].rgb);
+				LayerTintContrast[LayerIndex].rgb);
 		}
 		return lerp(NeutralAlbedo, Color * InverseFarWeight, FarInfluence);
 	}
@@ -268,13 +270,13 @@ float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSample
 			continue;
 		}
 		const uint Slot = Slots[LayerIndex];
-		const float Period = VoxelLandSlotPeriod(PackedPeriods, Slot);
+		const float Period = LayerPeriods[LayerIndex];
 		const float3 Phase = VoxelLandWrapPosition(Position, Period);
 		const FVoxelLandMaterialProjection A = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
 			Axes.Indices.x, Axes.Signs.x);
 		const FVoxelLandMaterialProjection B = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
 			Axes.Indices.y, Axes.Signs.y);
-		const float4 TintContrast = SlotTintContrast[Slot];
+		const float4 TintContrast = LayerTintContrast[LayerIndex];
 		const FVoxelLandMaterialLayer Layer = VoxelLandReadLayer(ColorArray, ColorSampler, NormalArray, NormalSampler,
 			ORMHArray, ORMHSampler, A, B, Axes, Slot, TintContrast.rgb, SurfaceNormal);
 		const float HeightWeight = Weight * exp2((saturate(Layer.ORMH.a) * 2.0 - 1.0) * saturate(TintContrast.a) * 4.0);
@@ -304,6 +306,129 @@ float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSample
 	const float3 NearResult = lerp(NeutralAlbedo, ColorSum * InverseHeightWeight, NearInfluence);
 	const float3 FarResult = lerp(NeutralAlbedo, FarColor * InverseFarWeight, FarInfluence);
 	return lerp(NearResult, FarResult, Transition);
+}
+
+uint VoxelLandResolvePaletteSlot(float SourceSlot, uint ActiveSlots)
+{
+	const float Rounded = round(SourceSlot);
+	return Rounded >= 0.0 && Rounded < float(ActiveSlots) ? (uint)Rounded : 0u;
+}
+
+float3 VoxelLandShadeTerrainIndexed(Texture2DArray ColorArray, SamplerState ColorSampler, Texture2DArray NormalArray,
+	SamplerState NormalSampler, Texture2DArray ORMHArray, SamplerState ORMHSampler, float4 SlotIds, float4 Weights,
+	float3 LocalPosition, float3 OriginHigh, float3 OriginLow, float3 SurfaceNormal, float3 ViewPosition,
+	float FarDistanceCm, float DebugMode, float AmbientVisibility, float AmbientOcclusionStrength,
+	Texture2D SlotMetadata, float SlotCount, out float3 WorldNormal, out float AO, out float Roughness, out float Metallic)
+{
+	const uint ActiveSlots = (uint)clamp(round(SlotCount), 1.0, 128.0);
+	uint4 Slots;
+	float4 TintContrast[4];
+	float4 Periods;
+	[unroll]
+	for (uint Index = 0; Index < 4; ++Index)
+	{
+		Slots[Index] = VoxelLandResolvePaletteSlot(SlotIds[Index], ActiveSlots);
+	}
+	VoxelLandPreparePaletteLayers(Slots, Weights);
+	[unroll]
+	for (uint LayerIndex = 0; LayerIndex < 4; ++LayerIndex)
+	{
+		const int Slot = (int)Slots[LayerIndex];
+		TintContrast[LayerIndex] = SlotMetadata.Load(int3(Slot, 0, 0));
+		Periods[LayerIndex] = max(SlotMetadata.Load(int3(Slot, 1, 0)).r, 0.0001);
+	}
+	return VoxelLandShadeTerrainResolved(ColorArray, ColorSampler, NormalArray, NormalSampler, ORMHArray, ORMHSampler,
+		Slots, Weights, LocalPosition, OriginHigh, OriginLow, SurfaceNormal, ViewPosition, FarDistanceCm, DebugMode,
+		AmbientVisibility, AmbientOcclusionStrength, TintContrast, Periods, WorldNormal, AO, Roughness, Metallic);
+}
+
+float3 VoxelLandShadeTerrainSingle(Texture2DArray ColorArray, SamplerState ColorSampler,
+	Texture2DArray NormalArray, SamplerState NormalSampler, Texture2DArray ORMHArray, SamplerState ORMHSampler,
+	float3 LocalPosition, float3 OriginHigh, float3 OriginLow, float3 SurfaceNormal, float3 ViewPosition,
+	float FarDistanceCm, float DebugMode, float AmbientVisibility, float AmbientOcclusionStrength,
+	Texture2D SlotMetadata, float SlotCount, float DrawSlot,
+	out float3 WorldNormal, out float AO, out float Roughness, out float Metallic)
+{
+	const int Slot = (int)VoxelLandResolvePaletteSlot(DrawSlot, (uint)clamp(round(SlotCount), 1.0, 128.0));
+	const float3 Tint = SlotMetadata.Load(int3(Slot, 0, 0)).rgb;
+	const float Period = max(SlotMetadata.Load(int3(Slot, 1, 0)).r, 0.0001);
+	const float LengthSquared = dot(SurfaceNormal, SurfaceNormal);
+	SurfaceNormal = LengthSquared > 0.0001 ? SurfaceNormal * rsqrt(LengthSquared) : float3(0, 0, 1);
+	const FVoxelLandMaterialAxes Axes = VoxelLandSelectProjections(SurfaceNormal);
+	const FDFVector3 Position = DFAdd(MakeDFVector3(OriginHigh, OriginLow), LocalPosition);
+	const float3 PositionDx = ddx(LocalPosition);
+	const float3 PositionDy = ddy(LocalPosition);
+	const float Distance = length(ViewPosition);
+	const float GeometryAO = lerp(1.0, saturate(AmbientVisibility), saturate(AmbientOcclusionStrength));
+	WorldNormal = SurfaceNormal;
+	AO = GeometryAO;
+	Roughness = 0.75;
+	Metallic = 0.0;
+
+	[branch]
+	if (DebugMode >= 0.5 && DebugMode < 4.5)
+	{
+		if (DebugMode < 1.5)
+		{
+			return float3(1.0, 0.0, 0.0);
+		}
+		if (DebugMode < 2.5)
+		{
+			return frac(float(Slot + 1) * float3(0.618034, 0.414214, 0.732051));
+		}
+		return DebugMode < 3.5 ? VoxelLandWrapPosition(Position, Period) : GeometryAO.xxx;
+	}
+
+	const bool bShowCombinedAO = DebugMode >= 4.5;
+	const float3 Phase = VoxelLandWrapPosition(Position, Period);
+	const FVoxelLandMaterialProjection A = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
+		Axes.Indices.x, Axes.Signs.x);
+	const FVoxelLandMaterialProjection B = VoxelLandProject(Phase, PositionDx / Period, PositionDy / Period,
+		Axes.Indices.y, Axes.Signs.y);
+	[branch]
+	if (Distance >= FarDistanceCm)
+	{
+		if (bShowCombinedAO)
+		{
+			return AO.xxx;
+		}
+		return VoxelLandLayerColor(ColorArray, ColorSampler, A, B, Axes, Slot, Tint);
+	}
+
+	const FVoxelLandMaterialLayer Layer = VoxelLandReadLayer(ColorArray, ColorSampler, NormalArray, NormalSampler,
+		ORMHArray, ORMHSampler, A, B, Axes, Slot, Tint, SurfaceNormal);
+	// One contribution has unit weight. The height-modulated weight cancels in the blend.
+	const float NearDetail = 1.0 - smoothstep(FarDistanceCm * 0.8, FarDistanceCm, Distance);
+	const float3 BlendedNormal = lerp(SurfaceNormal, Layer.Normal, NearDetail);
+	WorldNormal = dot(BlendedNormal, BlendedNormal) > 0.0001 ? normalize(BlendedNormal) : SurfaceNormal;
+	const float3 ORM = lerp(float3(1.0, Roughness, Metallic), Layer.ORMH.rgb, NearDetail);
+	AO = ORM.x * GeometryAO;
+	Roughness = ORM.y;
+	Metallic = ORM.z;
+	return bShowCombinedAO ? AO.xxx : Layer.Color;
+}
+
+// Version-one masters retain their generated scalar/vector parameter layout until rebaked.
+float3 VoxelLandShadeTerrain(Texture2DArray ColorArray, SamplerState ColorSampler, Texture2DArray NormalArray,
+	SamplerState NormalSampler, Texture2DArray ORMHArray, SamplerState ORMHSampler, float4 SlotIds, float4 Weights,
+	float3 LocalPosition, float3 OriginHigh, float3 OriginLow, float3 SurfaceNormal, float3 ViewPosition,
+	float FarDistanceCm, float DebugMode, float AmbientVisibility, float AmbientOcclusionStrength,
+	const float4 SlotTintContrast[32], const float4 PackedPeriods[8],
+	out float3 WorldNormal, out float AO, out float Roughness, out float Metallic)
+{
+	uint4 Slots = (uint4)round(clamp(SlotIds, 0.0, 31.0));
+	VoxelLandPreparePaletteLayers(Slots, Weights);
+	float4 TintContrast[4];
+	float4 Periods;
+	[unroll]
+	for (uint LayerIndex = 0; LayerIndex < 4; ++LayerIndex)
+	{
+		TintContrast[LayerIndex] = SlotTintContrast[Slots[LayerIndex]];
+		Periods[LayerIndex] = VoxelLandSlotPeriod(PackedPeriods, Slots[LayerIndex]);
+	}
+	return VoxelLandShadeTerrainResolved(ColorArray, ColorSampler, NormalArray, NormalSampler, ORMHArray, ORMHSampler,
+		Slots, Weights, LocalPosition, OriginHigh, OriginLow, SurfaceNormal, ViewPosition, FarDistanceCm, DebugMode,
+		AmbientVisibility, AmbientOcclusionStrength, TintContrast, Periods, WorldNormal, AO, Roughness, Metallic);
 }
 
 // Keep previously generated custom expressions valid until their material is updated.

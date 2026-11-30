@@ -1,10 +1,10 @@
 #include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
 
+#include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Materials/MaterialInterface.h"
 #if WITH_EDITOR
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
-#include "Engine/Texture2D.h"
 #include "Misc/DataValidation.h"
 #endif
 
@@ -22,6 +22,28 @@ public:
 		}
 #endif
 		return Array.GetArraySize();
+	}
+
+	[[nodiscard]] static bool IsMetadataValid(const UTexture2D* Texture)
+	{
+		if (!IsValid(Texture) || Texture->SRGB || !Texture->NeverStream || Texture->Filter != TF_Nearest
+			|| Texture->AddressX != TA_Clamp || Texture->AddressY != TA_Clamp)
+		{
+			return false;
+		}
+#if WITH_EDITORONLY_DATA
+		if (Texture->Source.IsValid())
+		{
+			return Texture->Source.GetSizeX() == FVoxelLandMaterialPaletteLimits::MaxSlots
+				&& Texture->Source.GetSizeY() == FVoxelLandMaterialPaletteLimits::MetadataRows
+				&& Texture->Source.GetFormat() == TSF_RGBA32F && Texture->Source.GetNumMips() == 1
+				&& Texture->CompressionSettings == TC_HDR_F32 && Texture->MipGenSettings == TMGS_NoMipmaps
+				&& !Texture->VirtualTextureStreaming;
+		}
+#endif
+		return Texture->GetSizeX() == FVoxelLandMaterialPaletteLimits::MaxSlots
+			&& Texture->GetSizeY() == FVoxelLandMaterialPaletteLimits::MetadataRows && Texture->GetNumMips() == 1
+			&& Texture->GetPixelFormat() == PF_A32B32G32R32F;
 	}
 
 #if WITH_EDITOR
@@ -54,7 +76,9 @@ FGuid UVoxelLandMaterialPalette::MakeLayoutIdentity(const TConstArrayView<FVoxel
 bool UVoxelLandMaterialPalette::ValidateBake(FText& OutError) const
 {
 	OutError = FText::GetEmpty();
-	if (BakeVersion != CurrentBakeVersion || BakedSlots.IsEmpty() || BakedSlots.Num() > MaxSlots
+	const bool bIsLegacy = BakeVersion == LegacyBakeVersion;
+	const int32 SlotLimit = bIsLegacy ? FVoxelLandMaterialPaletteLimits::LegacySlots : MaxSlots;
+	if ((!bIsLegacy && BakeVersion != CurrentBakeVersion) || BakedSlots.IsEmpty() || BakedSlots.Num() > SlotLimit
 		|| !ShadingIdentity.IsValid())
 	{
 		OutError = FText::Format(LOCTEXT("InvalidManifest", "Palette {0} has no supported bake. Bake the palette."),
@@ -88,7 +112,21 @@ bool UVoxelLandMaterialPalette::ValidateBake(FText& OutError) const
 				FText::FromString(GetPathName()));
 		return false;
 	}
+	if (!bIsLegacy && !FVoxelLandPaletteValidation::IsMetadataValid(SlotMetadata))
+	{
+		OutError = FText::Format(
+			LOCTEXT("InvalidMetadata", "Palette {0} has missing or incompatible slot metadata. Bake the palette."),
+			FText::FromString(GetPathName()));
+		return false;
+	}
 	return true;
+}
+
+bool UVoxelLandMaterialPalette::HasSingleSurfaceBake() const
+{
+	return BakeVersion == CurrentBakeVersion && SingleSurfaceVersion == CurrentSingleSurfaceVersion
+		&& IsValid(MasterMaterial) && IsValid(SingleSurfaceMaster) && SingleSurfaceMaster != MasterMaterial
+		&& SingleSurfaceMaster->GetOuter() == this && MasterMaterial->GetOuter() == this && IsValid(SlotMetadata);
 }
 
 #if WITH_EDITOR
@@ -119,8 +157,9 @@ bool UVoxelLandMaterialPalette::CaptureSourceFingerprints(TArray<FGuid>& OutFing
 bool UVoxelLandMaterialPalette::IsBakeStale() const
 {
 	TArray<FGuid> Fingerprints;
-	return BakeVersion != CurrentBakeVersion || SourceFingerprints.Num() != BakedSlots.Num()
-		|| !CaptureSourceFingerprints(Fingerprints) || SourceFingerprints != Fingerprints;
+	return !HasSingleSurfaceBake() || DerivedAppearanceVersion != CurrentDerivedAppearanceVersion
+		|| SourceFingerprints.Num() != BakedSlots.Num() || !CaptureSourceFingerprints(Fingerprints)
+		|| SourceFingerprints != Fingerprints;
 }
 
 EDataValidationResult UVoxelLandMaterialPalette::IsDataValid(FDataValidationContext& Context) const
@@ -133,8 +172,8 @@ EDataValidationResult UVoxelLandMaterialPalette::IsDataValid(FDataValidationCont
 	}
 	if (IsBakeStale())
 	{
-		Context.AddWarning(LOCTEXT(
-			"StaleBake", "The palette sources changed. The previous bake remains active until you bake again."));
+		Context.AddWarning(LOCTEXT("StaleBake",
+			"The palette sources or bake layout changed. The previous bake remains active until you bake again."));
 	}
 	const EDataValidationResult ParentResult = Super::IsDataValid(Context);
 	return ParentResult == EDataValidationResult::Invalid ? ParentResult : EDataValidationResult::Valid;

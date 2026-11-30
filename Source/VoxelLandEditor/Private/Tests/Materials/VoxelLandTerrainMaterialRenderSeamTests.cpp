@@ -8,10 +8,12 @@
 #include "Rendering/Components/VoxelLandChunkComponent.h"
 #include "Rendering/Materials/VoxelLandTerrainMaterial.h"
 #include "Components/SceneCaptureComponent2D.h"
+#include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "HAL/FileManager.h"
 #include "ImageUtils.h"
+#include "Materials/VoxelLandMaterialPaletteBaker.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "MaterialShared.h"
@@ -44,10 +46,18 @@ public:
 	{
 	}
 
-	bool Build(const UVoxelLandMaterialPalette& Palette)
+	bool Build(const UVoxelLandMaterialPalette& Palette, bool bUniformParity = false)
 	{
 		UMaterial* Parent = Palette.MasterMaterial->GetMaterial();
 		Parent->CacheShaders(EMaterialShaderPrecompileMode::Default);
+		if (bUniformParity)
+		{
+			if (!Test.TestTrue(TEXT("The indexed palette has both material variants"), Palette.HasSingleSurfaceBake()))
+			{
+				return false;
+			}
+			Palette.SingleSurfaceMaster->GetMaterial()->CacheShaders(EMaterialShaderPrecompileMode::Default);
+		}
 		if (GShaderCompilingManager)
 		{
 			GShaderCompilingManager->FinishAllCompilation();
@@ -66,14 +76,17 @@ public:
 			Test.AddError(TEXT("Terrain master did not compile for the active shader platform."));
 			return false;
 		}
-		const TArray<UTexture*> Arrays = {
-			Palette.BaseColorArray.Get(), Palette.NormalArray.Get(), Palette.ORMHArray.Get()};
-		FTextureCompilingManager::Get().FinishCompilation(Arrays);
-		for (UTexture* Array : Arrays)
+		TArray<UTexture*> Textures = {Palette.BaseColorArray.Get(), Palette.NormalArray.Get(), Palette.ORMHArray.Get()};
+		if (Palette.SlotMetadata)
 		{
-			Array->WaitForPendingInitOrStreaming();
-			if (!Test.TestTrue(TEXT("Palette array has a finished texture resource"),
-					Array->GetResource() && !Array->IsDefaultTexture()))
+			Textures.Add(Palette.SlotMetadata);
+		}
+		FTextureCompilingManager::Get().FinishCompilation(Textures);
+		for (UTexture* Texture : Textures)
+		{
+			Texture->WaitForPendingInitOrStreaming();
+			if (!Test.TestTrue(TEXT("Palette has a finished texture resource"),
+					Texture->GetResource() && !Texture->IsDefaultTexture()))
 			{
 				return false;
 			}
@@ -83,13 +96,29 @@ public:
 		{
 			return false;
 		}
+		if (bUniformParity)
+		{
+			const FMaterialResource* SingleResource =
+				Palette.SingleSurfaceMaster->GetMaterial()->GetMaterialResource(GMaxRHIShaderPlatform);
+			if (!Test.TestTrue(TEXT("The single-surface shader is ready for rendering"),
+					SingleResource && SingleResource->IsGameThreadShaderMapComplete()
+						&& SingleResource->GetCompileErrors().IsEmpty()))
+			{
+				return false;
+			}
+			SingleSurface = FVoxelLandTerrainMaterial::CreateSingleSurfaceInstance(GetTransientPackage(), Palette);
+			if (!Test.TestNotNull(TEXT("The single-surface MID binds the indexed palette"), SingleSurface))
+			{
+				return false;
+			}
+		}
 		FVoxelLandMaterialAppearance Appearance;
 		Appearance.SlotCount = 2;
 		FVoxelLandResolvedMaterialRule& Rule = Appearance.Rules.AddDefaulted_GetRef();
 		Rule.Slot = 1;
 		Rule.Input = EVoxelLandMaterialRuleInput::ElevationCm;
-		Rule.Threshold = ZAtSeam * VoxelSizeCm;
-		Rule.BlendWidth = 1300.0;
+		Rule.Threshold = bUniformParity ? 0.0 : ZAtSeam * VoxelSizeCm;
+		Rule.BlendWidth = bUniformParity ? 0.0 : 1300.0;
 		for (const int32 ChunkX : {-1, 0})
 		{
 			if (!AddChunk(ChunkX, Appearance))
@@ -191,6 +220,57 @@ public:
 
 	void ForceFarShading() { Material->SetScalarParameterValue(FVoxelLandTerrainMaterial::FarDistanceParameter, 1.f); }
 
+	bool CompareSingleSurface(float FarDistance, ESceneCaptureSource Source, const TCHAR* Label)
+	{
+		Capture->CaptureSource = Source;
+		Material->SetScalarParameterValue(FVoxelLandTerrainMaterial::FarDistanceParameter, FarDistance);
+		SingleSurface->SetScalarParameterValue(FVoxelLandTerrainMaterial::FarDistanceParameter, FarDistance);
+		for (UVoxelLandChunkComponent* Component : Components)
+		{
+			Component->SetMaterial(0, Material);
+		}
+		TArray<FColor> BlendedPixels;
+		TArray<FColor> SinglePixels;
+		if (!Read(BlendedPixels))
+		{
+			return false;
+		}
+		for (UVoxelLandChunkComponent* Component : Components)
+		{
+			Component->SetTerrainMaterials(Material, SingleSurface, 2);
+			if (!Test.TestEqual(TEXT("The uniform indexed draw uses the single-surface material"),
+					Component->GetMaterial(0), static_cast<UMaterialInterface*>(SingleSurface)))
+			{
+				return false;
+			}
+		}
+		if (!Read(SinglePixels))
+		{
+			return false;
+		}
+
+		int32 LargestDelta = 0;
+		int32 Covered = 0;
+		constexpr int32 Min = Width / 4;
+		constexpr int32 Max = 3 * Width / 4;
+		for (int32 Y = Min; Y < Max; ++Y)
+		{
+			for (int32 X = Min; X < Max; ++X)
+			{
+				const int32 Index = X + Y * Width;
+				const FColor& Blended = BlendedPixels[Index];
+				const FColor& Single = SinglePixels[Index];
+				Covered += Blended.R != 0 || Blended.G != 0 || Blended.B != 0;
+				LargestDelta = FMath::Max(LargestDelta, MaxChannelDelta(Blended, Single));
+			}
+		}
+		return Test.TestTrue(FString::Printf(TEXT("%s capture covers the terrain (%d pixels)"), Label, Covered),
+				   Covered > FMath::Square(Max - Min) * 3 / 4)
+			&& Test.TestTrue(
+				FString::Printf(TEXT("%s variants agree on GPU (largest delta %d/255)"), Label, LargestDelta),
+				LargestDelta <= 3);
+	}
+
 	static bool SavePng(TArray<FColor>& Pixels, const TCHAR* Name)
 	{
 		const FString Folder = FPaths::ProjectSavedDir() / TEXT("Automation/VoxelLand/TerrainMaterials");
@@ -266,6 +346,7 @@ private:
 	FPreviewScene Scene;
 	TArray<UVoxelLandChunkComponent*> Components;
 	UMaterialInstanceDynamic* Material = nullptr;
+	UMaterialInstanceDynamic* SingleSurface = nullptr;
 	UTextureRenderTarget2D* Target = nullptr;
 	USceneCaptureComponent2D* Capture = nullptr;
 };
@@ -314,6 +395,40 @@ bool FVoxelLandTerrainMaterialRenderSeamTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Save near capture"), Fixture.SavePng(Near, TEXT("ChunkSeamNear.png")));
 	TestTrue(TEXT("Save far capture"), Fixture.SavePng(Far, TEXT("ChunkSeamFar.png")));
 	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandTerrainSingleSurfaceRenderTest, "VoxelLand.Materials.SingleSurfaceRender",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelLandTerrainSingleSurfaceRenderTest::RunTest(const FString&)
+{
+	if (!FApp::CanEverRender() || GUsingNullRHI || GMaxRHIShaderPlatform != SP_PCD3D_SM6)
+	{
+		AddInfo(TEXT("Single-surface GPU comparison requires D3D12 SM6 and commandlet rendering."));
+		return true;
+	}
+	const UVoxelLandMaterialPalette* Source = LoadObject<UVoxelLandMaterialPalette>(
+		nullptr, TEXT("/VoxelLand/Examples/TerrainMaterials/DA_Palette_MeadowSlate.DA_Palette_MeadowSlate"));
+	if (!TestNotNull(TEXT("Shipped terrain palette is present"), Source))
+	{
+		return false;
+	}
+	const TStrongObjectPtr<UVoxelLandMaterialPalette> Palette(DuplicateObject(Source, GetTransientPackage()));
+	FText Error;
+	if (!FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error))
+	{
+		AddError(Error.ToString());
+		return false;
+	}
+	FVoxelLandTerrainMaterialRenderFixture Fixture(*this);
+	if (!Fixture.Build(*Palette, true))
+	{
+		return false;
+	}
+	const bool bNear = Fixture.CompareSingleSurface(50000.f, SCS_BaseColor, TEXT("Near base color"));
+	const bool bTransition = Fixture.CompareSingleSurface(5500.f, SCS_Normal, TEXT("Transition normals"));
+	const bool bFar = Fixture.CompareSingleSurface(1.f, SCS_BaseColor, TEXT("Far base color"));
+	return bNear && bTransition && bFar;
 }
 
 #endif

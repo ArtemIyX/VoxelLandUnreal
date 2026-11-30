@@ -23,6 +23,13 @@ bool FVoxelLandGenerator::SupportsM7FiniteSource() const
 		&& M6RedistanceBand == 0;
 }
 
+bool FVoxelLandGenerator::SupportsDistantFiniteHeight() const
+{
+	return SupportsM7FiniteSource() && GetM6CompatibilityHalo() == 0 && !bM6LegacySphereEnvelope
+		&& !(M4Overhang.Displacement.bEnabled && M4Overhang.Displacement.AmplitudeQ8 != 0)
+		&& !(M4HeightDetail.bEnabled && M4HeightDetail.AmplitudeQ8 != 0);
+}
+
 FVoxelLandError FVoxelLandGenerator::ValidateM7FiniteDemand(const FVoxelLandChunkKey& Key) const
 {
 	using FFootprint = FVoxelLandM7FiniteFootprint;

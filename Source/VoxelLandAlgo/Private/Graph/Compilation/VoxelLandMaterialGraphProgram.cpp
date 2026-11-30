@@ -1,5 +1,6 @@
 #include "Graph/Compilation/VoxelLandMaterialGraphProgram.h"
 
+#include "Data/Assets/Materials/VoxelLandMaterialPaletteLimits.h"
 #include "Data/Meshing/VoxelLandMaterialSignalSource.h"
 #include "Generation/Terrain/ChunkLocal/VoxelLandFixedLattice.h"
 #include "Graph/Compilation/VoxelLandMaterialGraphPoint.h"
@@ -143,8 +144,8 @@ bool FVoxelLandMaterialGraphProgram::EvaluatePreview(
 		const FVoxelLandMaterialGraphInstruction& Instruction = Instructions[Index];
 		if (Instruction.NodeId == Node && Instruction.Kind == EVoxelLandBuiltinNode::Surface)
 		{
-			double Weights[32] = {};
-			if (!Evaluate(Point, MakeArrayView(Weights)))
+			double Weights[FVoxelLandMaterialPaletteLimits::MaxSlots];
+			if (!Evaluate(Point, MakeArrayView(Weights, SlotCount)))
 			{
 				return false;
 			}

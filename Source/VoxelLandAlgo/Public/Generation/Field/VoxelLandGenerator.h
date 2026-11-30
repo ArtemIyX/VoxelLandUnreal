@@ -171,6 +171,8 @@ public:
 	bool SupportsM7CompletedField() const;
 	// Authored infinite terrain with a single-valued surface and no volumetric processing.
 	bool SupportsHeightClipmap() const;
+	// The immutable finite grid already includes erosion but excludes later shaping.
+	bool SupportsDistantFiniteHeight() const;
 	FVoxelLandError SampleHeightClipmap(
 		TConstArrayView<FInt64Vector> Locations, TArray<int32>& OutHeightQ8, TFunctionRef<bool()> IsCancelled) const;
 	const FVoxelLandProgram& GetProgram() const { return *Program; }

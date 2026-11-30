@@ -16,11 +16,13 @@ Mountain Biome and Rolling Hills are in the VoxelLand Examples folder. The other
 1. Import three tileable textures for each surface. Use square power-of-two sources with wrap addressing. The corresponding maps from every surface must agree in size and mip policy.
 2. Create **VoxelLand → Surface Material**. Assign albedo, tangent-space normal and ORMH. Albedo uses sRGB. Normal and ORMH use linear data. ORMH channels are occlusion, roughness, metallic and blend height. An entirely opaque height channel requires explicit confirmation.
 3. Set the surface tile period in centimeters. Increase it for broader texture features. Tint changes the sampled color. Height blend contrast changes how strongly the packed height affects a blend.
-4. Create **VoxelLand → Material Palette**. Add between one and 32 surfaces. Place the fallback surface in the first slot. Invoke **Bake Palette** and save. The palette records its slot mapping and stores three generated texture arrays. Each bake accepts up to 384 MiB of combined uncompressed top-mip BGRA8 data across the three arrays. This fits 32 surfaces at 1024 × 1024 per map. Reduce resolution or slot count if the bake exceeds the cap.
+4. Create **VoxelLand → Material Palette**. Add between one and 128 surfaces. Place the fallback surface in the first slot. Invoke **Bake Palette** and save. The palette stores three generated texture arrays and a 4 KiB indexed metadata texture. The three arrays share a 384 MiB uncompressed source budget. This fits 32 surfaces at 1024 × 1024 per map or 128 at 512 × 512. A separate cooked payload budget and the active renderer's format and array limits also apply.
 5. Create **VoxelLand → Material Setup** and select the palette. Add elevation or slope rules. Elevation thresholds and widths use centimeters. Slope uses degrees from up. The blend interval is centered on the threshold. Each later rule layers its surface over the result of preceding rules.
 6. Assign that setup to a World Config. Keep the config selected while previewing **Terrain**. Named scalar output previews remain available for inspecting graph data.
 
-After adjusting source maps, tint, period, blend contrast or palette order, rebake and save the palette. For a failed bake, fix the texture or slot named in the diagnostic and retry. The last successful bake remains available during correction. A rule refers to a stable surface ID, so a reordered palette continues to select the intended surfaces after rebaking. Existing setups with a plain Material still use that material.
+After adjusting source maps, tint, period, blend contrast or palette order, rebake and save the palette. For a failed bake, fix the texture or slot named in the diagnostic and retry. The last successful bake remains available during correction. A rule refers to a stable surface ID, so a reordered palette continues to select the intended surfaces after rebaking. Legacy 32-slot bakes and plain Material setups still render. Rebake a legacy palette to use the indexed layout.
+
+A current bake supplies a single-surface shader for complete draws that use one full-weight surface. Terrain and transition draws qualify independently. Mixed draws use the indexed blend shader. Set `voxel.Material.SingleSurface 0` before world initialization to force the indexed blend shader for comparisons. Rebake older indexed palettes to add the single-surface shader.
 
 ## Author grass patches with a Material Graph
 
@@ -45,7 +47,9 @@ Run the tests from the UE 5.7 Automation window or use `UnrealEditor-Cmd.exe` wi
 | Test filter | Arguments and evidence |
 |---|---|
 | `VoxelLand.Materials.Examples` | Loads the shipped configs and the baked palette, checks its validation state, and checks setup bindings |
-| `VoxelLand.Materials.AllSlots` | Bakes and validates a transient 32-surface palette and checks the last slot mapping |
+| `VoxelLand.Materials.AllSlots` | Bakes 100- and 128-surface palettes and checks the last slot mapping |
+| `VoxelLand.Materials.SingleSurfaceDraw` | Checks runtime slot selection, shared bindings, transition geometry, and mixed draw fallback |
+| `VoxelLand.Materials.SingleSurfaceRender` | Uses DX12 to compare base color and normals through the one-layer and indexed blend shaders |
 | `VoxelLand.Materials.RenderSeam` | Use `-d3d12 -AllowCommandletRendering` with DX12 SM6. Renders two adjacent packed Surface Nets chunks, reads back near and far base color, and compares phase at positive and negative logical offsets around 10 km |
 | `VoxelLand.Materials.WorldModes` | Use the same DX12 arguments. Checks that real terrain actors publish the same palette instance on visible chunks in all four modes, move to a new Infinite Height clipmap revision, and preserve the previous world when appearance rules change during initialization |
 
@@ -56,6 +60,6 @@ Shared shader or sample content can be generated explicitly in a checkout withou
 1. `VoxelLand.Materials.CreateMaster` with `-VoxelLandCreateTerrainMaster`
 2. `VoxelLand.Materials.CreateExamples` with `-VoxelLandCreateTerrainMaterialExamples`
 
-For an optional 32-slot cook fixture, run `VoxelLand.Materials.AllSlots` with `-VoxelLandCreateTerrainMaterialCookFixture`. It saves `/Game/VoxelLandMaterialVerification/DA_Palette_AllSlots`. Run the Windows cooker with `-Package=/Game/VoxelLandMaterialVerification/DA_Palette_AllSlots+/VoxelLand/Examples/TerrainMaterials/WC_InfiniteMountainBiome+/VoxelLand/Examples/TerrainMaterials/WC_DensityMaterials` to include the fixture, examples, and their shared master. The ordinary unit test builds in memory and leaves no fixture packages on disk.
+For optional cook fixtures, run `VoxelLand.Materials.AllSlots` with `-VoxelLandCreateTerrainMaterialCookFixture`. It saves `DA_Palette_100Slots`, `DA_Palette_AllSlots`, and a slot 127 World Config under `/Game/VoxelLandMaterialVerification/`. The ordinary automation run builds in memory.
 
-After a standard Windows cook of the fixture and the example palette, launch a fresh editor command process with `-nullrhi -VoxelLandCookedMaterialRoot="<cook output>/Windows/VoxelLandExample"` and run `VoxelLand.Materials.CookedProbe`. Point it at the directory containing both the cooked `Content` and `Plugins` folders. The test reloads the cooked packages, checks stripped authoring data, formats and mip payloads, and compares their shared master reference. Run `VoxelLand.Materials.RenderSeam` separately to check the shader under DX12.
+Cook both palettes and `/VoxelLand/Examples/TerrainMaterials/DA_Palette_MeadowSlate` as versioned Windows content for the editor probe. Run `VoxelLand.Materials.CookedProbe` in a fresh editor command process with `-nullrhi -VoxelLandCookedMaterialRoot="<cook output>/Windows/VoxelLandExample"`. It checks that source art is stripped and that array slices, compressed payloads, and the indexed texture survive cook. For a render smoke, place a Clipmap Demo actor using `WC_HighMaterialSlot` and run the cooked map on DX12. Use `VoxelLand.Materials.RenderSeam` for the legacy render check.

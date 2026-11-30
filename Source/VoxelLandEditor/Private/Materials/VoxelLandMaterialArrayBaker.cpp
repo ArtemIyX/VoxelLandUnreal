@@ -5,6 +5,9 @@
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
+#include "Misc/App.h"
+#include "PixelFormat.h"
+#include "RHI.h"
 #include "UObject/UObjectGlobals.h"
 
 #define LOCTEXT_NAMESPACE "VoxelLandMaterialArrayBaker"
@@ -14,6 +17,33 @@ class FVoxelLandMaterialSource final
 public:
 	static constexpr int32 MaxSourceExtent = 2048;
 	static constexpr int32 SourceMip = 0;
+	static constexpr int32 ArraySamplerCount = 3;
+
+	static int64 EstimateDesktopCookedSlice(int64 Width, int64 Height)
+	{
+		// BC7 and BC5 both use 16-byte 4x4 blocks, including the smallest mips.
+		int64 Bytes = 0;
+		while (true)
+		{
+			Bytes += FMath::DivideAndRoundUp(Width, int64(4)) * FMath::DivideAndRoundUp(Height, int64(4)) * 16;
+			if (Width == 1 && Height == 1)
+			{
+				return Bytes;
+			}
+			Width = FMath::Max(int64(1), Width / 2);
+			Height = FMath::Max(int64(1), Height / 2);
+		}
+	}
+
+	static FText BudgetError(const UVoxelLandMaterialPalette& Palette, const FText& Kind, const FText& Resource,
+		int64 Required, int64 Available)
+	{
+		return FText::Format(
+			LOCTEXT("ExceededBudget",
+				"Palette {0}, {1}: {2} requires {3} bytes including this resource. The budget is {4} bytes."),
+			FText::FromString(Palette.GetPathName()), Kind, Resource, FText::AsNumber(Required),
+			FText::AsNumber(Available));
+	}
 
 	[[nodiscard]] static FName GetArrayName(const EVoxelLandMaterialTextureChannel Channel)
 	{
@@ -165,10 +195,29 @@ bool FVoxelLandMaterialArrayBaker::TryAddSourceBytes(
 bool FVoxelLandMaterialArrayBaker::ValidateSourceBudget(const UVoxelLandMaterialPalette& Palette, FText& OutError)
 {
 	check(!Palette.Surfaces.IsEmpty() && Palette.Surfaces[0]);
+	const int32 Slots = Palette.Surfaces.Num();
+	const uint32 AvailableSlices = GetMaxTextureArrayLayers();
+	if (static_cast<uint32>(Slots) > AvailableSlices)
+	{
+		OutError = FText::Format(
+			LOCTEXT("SliceCapacity", "Palette arrays require {0} slices. The active rendering target supports {1}."),
+			FText::AsNumber(Slots), FText::AsNumber(AvailableSlices));
+		return false;
+	}
+	if (GIsRHIInitialized && !GUsingNullRHI
+		&& (GetMaxTextureSamplers() < FVoxelLandMaterialSource::ArraySamplerCount
+			|| !UE::PixelFormat::HasCapabilities(
+				PF_A32B32G32R32F, EPixelFormatCapabilities::Texture2D | EPixelFormatCapabilities::TextureLoad)))
+	{
+		OutError = LOCTEXT("UnsupportedPaletteLookup",
+			"The active rendering target must support three texture array samplers and indexed RGBA32F texture reads for slot metadata.");
+		return false;
+	}
 	const UVoxelLandSurfaceMaterial& First = *Palette.Surfaces[0];
 	constexpr EVoxelLandMaterialTextureChannel Channels[] = {EVoxelLandMaterialTextureChannel::BaseColor,
 		EVoxelLandMaterialTextureChannel::Normal, EVoxelLandMaterialTextureChannel::ORMH};
 	int64 TotalSourceBytes = 0;
+	int64 TotalCookedBytes = FVoxelLandMaterialPaletteLimits::MetadataBytes;
 	for (const EVoxelLandMaterialTextureChannel Channel : Channels)
 	{
 		const UTexture2D* Texture = FVoxelLandMaterialSource::GetTexture(First, Channel);
@@ -178,14 +227,91 @@ bool FVoxelLandMaterialArrayBaker::ValidateSourceBudget(const UVoxelLandMaterial
 			OutError = FVoxelLandMaterialSource::GetError(First, Texture, 0, Channel, Issue);
 			return false;
 		}
-		const int64 SliceBytes = Texture->Source.CalcMipSize(0, 0, FVoxelLandMaterialSource::SourceMip);
-		if (!TryAddSourceBytes(SliceBytes, Palette.Surfaces.Num(), TotalSourceBytes))
+		const int64 Width = Texture->Source.GetSizeX();
+		const int64 Height = Texture->Source.GetSizeY();
+		const FText Resource = FText::FromName(FVoxelLandMaterialSource::GetArrayName(Channel));
+		const uint32 AvailableExtent = GetMax2DTextureDimension();
+		if (Width > AvailableExtent || Height > AvailableExtent)
 		{
 			OutError = FText::Format(
-				LOCTEXT("SourceBudget",
-					"Palette {0} exceeds the {1} MiB combined uncompressed source limit when adding its {2} array. Reduce texture resolution or remove surfaces, then bake again."),
-				FText::FromString(Palette.GetPathName()), FText::AsNumber(MaxStagedSourceBytes / BytesPerMiB),
-				FText::FromName(FVoxelLandMaterialSource::GetArrayName(Channel)));
+				LOCTEXT("ExtentCapacity", "{0} needs {1} × {2} pixels. The active target supports {3} per axis."),
+				Resource, FText::AsNumber(Width), FText::AsNumber(Height), FText::AsNumber(AvailableExtent));
+			return false;
+		}
+		const int64 SliceBytes = Texture->Source.CalcMipSize(0, 0, FVoxelLandMaterialSource::SourceMip);
+		if (!TryAddSourceBytes(SliceBytes, Slots, TotalSourceBytes))
+		{
+			OutError = FVoxelLandMaterialSource::BudgetError(Palette, LOCTEXT("SourceBudget", "source payload"),
+				Resource, TotalSourceBytes + SliceBytes * Slots, MaxStagedSourceBytes);
+			return false;
+		}
+		TotalCookedBytes += FVoxelLandMaterialSource::EstimateDesktopCookedSlice(Width, Height) * Slots;
+		if (TotalCookedBytes > MaxCookedPayloadBytes)
+		{
+			OutError = FVoxelLandMaterialSource::BudgetError(Palette,
+				LOCTEXT("ProjectedCookedBudget", "projected desktop mip payload"), Resource, TotalCookedBytes,
+				MaxCookedPayloadBytes);
+			return false;
+		}
+	}
+	return true;
+}
+
+bool FVoxelLandMaterialArrayBaker::ValidateCookedBudget(UVoxelLandMaterialPalette& Palette, FText& OutError)
+{
+	if (!FApp::CanEverRender() || GUsingNullRHI)
+	{
+		// Headless bakes apply the desktop estimate in ValidateSourceBudget. Platform mip data
+		// is measured here only for the active rendering target.
+		return true;
+	}
+
+	UTexture2D& Metadata = *Palette.SlotMetadata;
+	// Finish the texture compiler's resource update too. A proxy can report default texture values.
+	Metadata.BlockOnAnyAsyncBuild();
+	const FTexturePlatformData* MetadataData = Metadata.GetPlatformData();
+	if (!MetadataData)
+	{
+		OutError = LOCTEXT(
+			"MissingPlatformMetadata", "The active render target did not build the palette's indexed slot metadata.");
+		return false;
+	}
+	if (MetadataData->SizeX != FVoxelLandMaterialPaletteLimits::MaxSlots
+		|| MetadataData->SizeY != FVoxelLandMaterialPaletteLimits::MetadataRows || MetadataData->Mips.Num() != 1
+		|| MetadataData->PixelFormat != PF_A32B32G32R32F)
+	{
+		OutError = FText::Format(
+			LOCTEXT("InvalidPlatformMetadata",
+				"The active render target built {0} × {1} slot metadata with {2} mips and format {3}. Expected {4} × {5} RGBA32F with one mip."),
+			FText::AsNumber(MetadataData->SizeX), FText::AsNumber(MetadataData->SizeY),
+			FText::AsNumber(MetadataData->Mips.Num()), FText::FromString(GPixelFormats[MetadataData->PixelFormat].Name),
+			FText::AsNumber(FVoxelLandMaterialPaletteLimits::MaxSlots),
+			FText::AsNumber(FVoxelLandMaterialPaletteLimits::MetadataRows));
+		return false;
+	}
+
+	UTexture2DArray* const Arrays[] = {Palette.BaseColorArray, Palette.NormalArray, Palette.ORMHArray};
+	int64 RequiredBytes = FVoxelLandMaterialPaletteLimits::MetadataBytes;
+	for (UTexture2DArray* Array : Arrays)
+	{
+		Array->BlockOnAnyAsyncBuild();
+		const FTexturePlatformData* Data = Array->GetPlatformData();
+		if (!Data || Data->Mips.IsEmpty() || Data->GetNumSlices() != Palette.BakedSlots.Num())
+		{
+			OutError = FText::Format(
+				LOCTEXT("MissingPlatformData", "The active render target did not build {0} with all palette slices."),
+				FText::FromString(Array->GetName()));
+			return false;
+		}
+		for (const FTexture2DMipMap& Mip : Data->Mips)
+		{
+			RequiredBytes += Mip.BulkData.GetBulkDataSize();
+		}
+		if (RequiredBytes > MaxCookedPayloadBytes)
+		{
+			OutError = FVoxelLandMaterialSource::BudgetError(Palette,
+				LOCTEXT("ActualPlatformBudget", "active target mip payload"), FText::FromString(Array->GetName()),
+				RequiredBytes, MaxCookedPayloadBytes);
 			return false;
 		}
 	}

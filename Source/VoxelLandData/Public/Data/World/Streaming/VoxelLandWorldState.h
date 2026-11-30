@@ -8,6 +8,10 @@
 class AVoxelLandRegion;
 class FRunnableThread;
 class FVoxelLandGenerator;
+#if !UE_SERVER
+class FVoxelLandDistantStream;
+class FVoxelLandDistantRenderSink;
+#endif
 struct FVoxelLandMaterialAppearance;
 namespace VoxelLandWorldPrivate
 {
@@ -38,6 +42,10 @@ struct FVoxelLandWorldState
 	TMap<FIntVector, TWeakObjectPtr<AVoxelLandRegion>> RegionMap;
 	TSet<FIntVector> HiddenRegions;
 	TUniquePtr<VoxelLandWorldPrivate::FM7VisualState> M7Visual;
+#if !UE_SERVER
+	TUniquePtr<FVoxelLandDistantStream> DistantStream;
+	TSharedPtr<FVoxelLandDistantRenderSink> DistantRenderSink;
+#endif
 #if WITH_DEV_AUTOMATION_TESTS
 	TSharedPtr<FVoxelLandTestBarrier, ESPMode::ThreadSafe> NextBarrier;
 #endif

@@ -12,6 +12,8 @@ class VOXELLAND_API FVoxelLandChaosCookResult final
 {
 public:
 	FVoxelLandChaosCookResult(UVoxelLandChaosCookProvider& InProvider, UBodySetup& InBodySetup);
+	FVoxelLandChaosCookResult(const FVoxelLandChaosCookResult& Other);
+	FVoxelLandChaosCookResult& operator=(const FVoxelLandChaosCookResult& Other);
 	~FVoxelLandChaosCookResult();
 
 	UVoxelLandChaosCookProvider* GetProvider() const;

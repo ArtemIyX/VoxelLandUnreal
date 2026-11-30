@@ -5,7 +5,9 @@
 #include "World/VoxelLandWorldCoordinates.h"
 
 #include "Camera/CameraActor.h"
+#include "Engine/Engine.h"
 #include "Engine/World.h"
+#include "UnrealClient.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/CommandLine.h"
@@ -38,6 +40,11 @@ public:
 void AVoxelLandClipmapDemo::ConfigureFlight()
 {
 	const TCHAR* CommandLine = FCommandLine::Get();
+	if (FParse::Param(CommandLine, TEXT("VoxelLandDistantTerrain")))
+	{
+		bEnableM17DistantTerrain = true;
+	}
+	FParse::Value(CommandLine, TEXT("VoxelLandDistantRadiusCm="), M17DistantRadiusCm);
 	bFlightRequested = !bDataOnly && FParse::Param(CommandLine, TEXT("VoxelLandClipmapFlight"));
 	if (!bFlightRequested)
 	{
@@ -88,6 +95,12 @@ void AVoxelLandClipmapDemo::StartFlight()
 	FVector LocalOrigin;
 	FRotator OriginalRotation;
 	Controller->GetPlayerViewPoint(LocalOrigin, OriginalRotation);
+	double HeightOffsetCm = 0.0;
+	FParse::Value(FCommandLine::Get(), TEXT("VoxelLandClipmapFlightHeightOffsetCm="), HeightOffsetCm);
+	if (FMath::IsFinite(HeightOffsetCm))
+	{
+		LocalOrigin.Z += FMath::Clamp(HeightOffsetCm, -100000.0, 100000.0);
+	}
 	if (!VoxelLandWorldCoordinates::ToGlobal(LocalOrigin, World->OriginLocation, FlightOrigin))
 	{
 		bFlightReady = false;
@@ -97,7 +110,11 @@ void AVoxelLandClipmapDemo::StartFlight()
 	FActorSpawnParameters Parameters;
 	Parameters.Owner = this;
 	Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	const FRotator Rotation(FVoxelLandClipmapFlightRoute::CameraPitch, 0.0, 0.0);
+	double Pitch = FVoxelLandClipmapFlightRoute::CameraPitch;
+	FParse::Value(FCommandLine::Get(), TEXT("VoxelLandClipmapFlightPitch="), Pitch);
+	const FRotator Rotation(
+		FMath::IsFinite(Pitch) ? FMath::Clamp(Pitch, -89.0, 0.0) : FVoxelLandClipmapFlightRoute::CameraPitch, 0.0, 0.0);
+	FParse::Value(FCommandLine::Get(), TEXT("VoxelLandClipmapFlightScreenshot="), FlightScreenshotCheckpoint);
 	ACameraActor* Camera = World->SpawnActor<ACameraActor>(LocalOrigin, Rotation, Parameters);
 	if (!Camera)
 	{
@@ -252,6 +269,12 @@ void AVoxelLandClipmapDemo::SampleFlightCoverage(int32 Checkpoint, double Offset
 		TRACE_BOOKMARK(TEXT("VoxelLand clipmap flight revision %llu"), FlightLastTicket);
 		UE_LOG(LogTemp, Display, TEXT("ClipmapFlight revision=%llu checkpoint=%d offsetCm=%.0f %s"), FlightLastTicket,
 			Checkpoint, Offset, *Coverage);
+	}
+	if (FlightScreenshotCheckpoint >= 0 && Checkpoint == FlightScreenshotCheckpoint && FlightLastTicket != 0
+		&& bFlightDepartureSettled && GEngine && GEngine->GameViewport)
+	{
+		FScreenshotRequest::RequestScreenshot(TEXT("VoxelLandClipmapFlight"), false, true, false);
+		FlightScreenshotCheckpoint = INDEX_NONE;
 	}
 }
 

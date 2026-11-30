@@ -250,6 +250,7 @@ bool UVoxelLandChunkComponent::SetMesh(TSharedPtr<const FVoxelLandMeshData, ESPM
 		}
 	}
 	Mesh = MoveTemp(InMesh);
+	UpdateSingleSurfaceSlot();
 	UpdateBounds();
 	MarkRenderStateDirty();
 	return true;
@@ -289,6 +290,7 @@ void UVoxelLandChunkComponent::ClearMesh()
 {
 	check(IsInGameThread());
 	Mesh.Reset();
+	SingleSurfaceSlot = INDEX_NONE;
 	UpdateBounds();
 	MarkRenderStateDirty();
 }
@@ -328,22 +330,55 @@ FBoxSphereBounds UVoxelLandChunkComponent::CalcBounds(const FTransform& LocalToW
 
 UMaterialInterface* UVoxelLandChunkComponent::GetMaterial(int32 ElementIndex) const
 {
-	return ElementIndex == 0 ? TerrainMaterial.Get() : nullptr;
+	if (ElementIndex != 0)
+	{
+		return nullptr;
+	}
+	return SingleSurfaceSlot == INDEX_NONE ? TerrainMaterial.Get() : SingleSurfaceMaterial.Get();
 }
 
 void UVoxelLandChunkComponent::SetMaterial(int32 ElementIndex, UMaterialInterface* Material)
 {
-	if (ElementIndex == 0 && TerrainMaterial != Material)
+	if (ElementIndex == 0)
+	{
+		SetTerrainMaterials(Material, nullptr, 0);
+	}
+}
+
+void UVoxelLandChunkComponent::SetTerrainMaterials(
+	UMaterialInterface* Material, UMaterialInterface* SingleSurface, uint8 SlotCount)
+{
+	check(IsInGameThread());
+	if (!Material || SingleSurface == Material || SlotCount == 0)
+	{
+		SingleSurface = nullptr;
+	}
+	if (TerrainMaterial != Material || SingleSurfaceMaterial != SingleSurface || MaterialSlotCount != SlotCount)
 	{
 		TerrainMaterial = Material;
+		SingleSurfaceMaterial = SingleSurface;
+		MaterialSlotCount = SlotCount;
+		UpdateSingleSurfaceSlot();
 		MarkRenderStateDirty();
+	}
+}
+
+void UVoxelLandChunkComponent::UpdateSingleSurfaceSlot()
+{
+	const int32 Slot =
+		Mesh && SingleSurfaceMaterial ? FVoxelLandTerrainMaterial::FindSingleSurfaceSlot(*Mesh) : INDEX_NONE;
+	const int32 PriorSlot = SingleSurfaceSlot;
+	SingleSurfaceSlot = Slot < MaterialSlotCount ? Slot : INDEX_NONE;
+	if (SingleSurfaceSlot != INDEX_NONE && SingleSurfaceSlot != PriorSlot)
+	{
+		SetCustomPrimitiveDataFloat(FVoxelLandTerrainMaterial::SingleSurfaceSlotIndex, SingleSurfaceSlot);
 	}
 }
 
 void UVoxelLandChunkComponent::GetUsedMaterials(
 	TArray<UMaterialInterface*>& OutMaterials, bool bGetDebugMaterials) const
 {
-	UMaterialInterface* Material = TerrainMaterial.Get();
+	UMaterialInterface* Material = GetMaterial(0);
 	if (!Material || !Material->GetMaterial() || Material->GetMaterial()->MaterialDomain != MD_Surface)
 	{
 		Material = UMaterial::GetDefaultMaterial(MD_Surface);

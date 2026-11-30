@@ -323,6 +323,42 @@ private:
 	}
 };
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandBakeProfilePalette, "VoxelLand.Materials.BakeProfilePalette",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FVoxelLandBakeProfilePalette::RunTest(const FString&)
+{
+	FString Path;
+	if (!FParse::Value(FCommandLine::Get(), TEXT("VoxelLandBakeProfilePalette="), Path))
+	{
+		return true;
+	}
+	if (!Path.StartsWith(TEXT("/Game/__M17Profile/")))
+	{
+		AddError(TEXT("The profile bake requires an explicit palette object path under /Game/__M17Profile/."));
+		return false;
+	}
+	const TStrongObjectPtr<UVoxelLandMaterialPalette> Palette(LoadObject<UVoxelLandMaterialPalette>(nullptr, *Path));
+	if (!Palette || !Palette->IsAsset() || Palette->GetPathName() != Path)
+	{
+		AddError(FString::Printf(TEXT("Could not find the exact profile palette %s."), *Path));
+		return false;
+	}
+	FText Error;
+	if (!FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error) || !Palette->HasSingleSurfaceBake())
+	{
+		AddError(FString::Printf(TEXT("Could not bake both terrain variants for %s. %s"), *Path, *Error.ToString()));
+		return false;
+	}
+	UPackage* Package = Palette->GetOutermost();
+	const FString Filename =
+		FPackageName::LongPackageNameToFilename(Package->GetName(), FPackageName::GetAssetPackageExtension());
+	FSavePackageArgs Args;
+	Args.TopLevelFlags = RF_Public | RF_Standalone;
+	return TestTrue(
+		TEXT("Save the explicit profile palette"), UPackage::SavePackage(Package, Palette.Get(), *Filename, Args));
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FVoxelLandCreateGrassPatches, "VoxelLand.Materials.CreateGrassPatches",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
@@ -397,6 +433,39 @@ bool FVoxelLandMaterialGraphProgramTests::RunTest(const FString&)
 	{
 		TestEqual(TEXT("Fixed seed and position reproduce the exact slot weight"), Repeat[Slot], First[Slot]);
 	}
+
+	constexpr int32 MaxSlots = UVoxelLandMaterialPalette::MaxSlots;
+	TArray<FGuid> LargePalette;
+	LargePalette.Reserve(MaxSlots + 1);
+	for (int32 Slot = 0; Slot < MaxSlots; ++Slot)
+	{
+		LargePalette.Emplace(10, 7, 1, Slot + 1);
+	}
+	const FGuid HighSlotSurfaces[] = {LargePalette[0], LargePalette[32], LargePalette.Last()};
+	const FVoxelLandGraphSnapshot HighSlotSource = FBuilder::Make(HighSlotSurfaces, false);
+	FProgramPtr HighSlotProgram;
+	if (!TestTrue(TEXT("Compile a graph referencing slots 32 and 127"),
+			FVoxelLandMaterialGraphProgram::Compile(HighSlotSource, LargePalette, HighSlotProgram, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	double HighSlotWeights[MaxSlots] = {};
+	Point.SlopeDegrees = 0.0;
+	TestTrue(TEXT("Evaluate weights across the 128-slot palette"), HighSlotProgram->Evaluate(Point, HighSlotWeights));
+	TestEqual(TEXT("Slot 32 keeps its contribution"), HighSlotWeights[32], double(FBuilder::ReferenceAlpha));
+	Point.SlopeDegrees = 85.0;
+	TestTrue(TEXT("Evaluate the high-slot output"), HighSlotProgram->Evaluate(Point, HighSlotWeights));
+	TestEqual(TEXT("Slot 127 receives the full contribution"), HighSlotWeights[MaxSlots - 1], 1.0);
+	double PreviewWeight = 0.0;
+	TestTrue(TEXT("Preview slot 127"),
+		HighSlotProgram->EvaluatePreview(HighSlotSource.Nodes[FBuilder::SlateSlot].Id, Point, PreviewWeight));
+	TestEqual(TEXT("The preview reports slot 127's contribution"), PreviewWeight, 1.0);
+	LargePalette.Emplace(10, 7, 1, MaxSlots + 1);
+	FProgramPtr OversizedProgram;
+	TestFalse(TEXT("A 129-slot palette exceeds the compiler cap"),
+		FVoxelLandMaterialGraphProgram::Compile(HighSlotSource, LargePalette, OversizedProgram, Error));
+	TestFalse(TEXT("Oversized compile publishes no program"), OversizedProgram.IsValid());
 
 	const FGuid MissingSurfacePalette[] = {Palette[0], Palette[2]};
 	FProgramPtr Rejected;

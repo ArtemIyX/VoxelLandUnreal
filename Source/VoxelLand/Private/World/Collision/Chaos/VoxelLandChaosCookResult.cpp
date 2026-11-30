@@ -9,6 +9,10 @@ FVoxelLandChaosCookResult::FVoxelLandChaosCookResult(UVoxelLandChaosCookProvider
 {
 }
 
+FVoxelLandChaosCookResult::FVoxelLandChaosCookResult(const FVoxelLandChaosCookResult& Other) = default;
+
+FVoxelLandChaosCookResult& FVoxelLandChaosCookResult::operator=(const FVoxelLandChaosCookResult& Other) = default;
+
 FVoxelLandChaosCookResult::~FVoxelLandChaosCookResult() = default;
 
 UVoxelLandChaosCookProvider* FVoxelLandChaosCookResult::GetProvider() const

@@ -133,8 +133,8 @@ void FindReusableHeightRegions(FM7VisualState& Visual, const FIntVector& RegionD
 int64 EstimateStagedBytes(const FM7MeshPtr& Mesh)
 {
 	return Mesh ? int64(Mesh->Vertices.GetAllocatedSize()) + Mesh->Indices.GetAllocatedSize()
-			+ Mesh->MaterialBlend.GetAllocatedSize() + Mesh->AmbientVisibility.GetAllocatedSize()
-		: 0;
+					  + Mesh->MaterialBlend.GetAllocatedSize() + Mesh->AmbientVisibility.GetAllocatedSize()
+				: 0;
 }
 
 bool SameSourceFrontier(const FM7RenderRevision& A, const FM7RenderRevision& B)
@@ -415,14 +415,16 @@ void AVoxelLandWorld::AdvanceM7Publication()
 			Visual->StagedRegions.Add(RegionKey, Region);
 		}
 		const bool bTerrainReady =
-			!Draw.Terrain || Region->Publish(Draw.Key.Coordinate, Draw.LogicalOrigin, Draw.Terrain, TerrainMaterial);
+			!Draw.Terrain
+			|| Region->Publish(Draw.Key.Coordinate, Draw.LogicalOrigin, Draw.Terrain, TerrainMaterial, false,
+				GetSingleSurfaceTerrainMaterial(), TerrainMaterialSlotCount);
 		if (!IsCurrent())
 		{
 			return;
 		}
-		const bool bCurtainReady =
-			!Draw.Curtain
-			|| Region->Publish(Draw.Key.Coordinate, Draw.LogicalOrigin, Draw.Curtain, TerrainMaterial, true);
+		const bool bCurtainReady = !Draw.Curtain
+								|| Region->Publish(Draw.Key.Coordinate, Draw.LogicalOrigin, Draw.Curtain,
+									TerrainMaterial, true, GetSingleSurfaceTerrainMaterial(), TerrainMaterialSlotCount);
 		if (!IsCurrent())
 		{
 			return;
@@ -465,6 +467,7 @@ void AVoxelLandWorld::AdvanceM7Publication()
 	// The full replacement has validated components before any old region is
 	// hidden or retired. Both terrain and skirt have separate render payloads.
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_SwapClipmapRegions);
+	InvalidateDistantTerrainCoverage();
 	FM7Regions Old = MoveTemp(Visual->Regions);
 	Visual->Regions = MoveTemp(Visual->StagedRegions);
 	for (const FVoxelLandChunkKey& Key : Visual->ReusableStagedRegions)
@@ -491,7 +494,7 @@ void AVoxelLandWorld::AdvanceM7Publication()
 		{
 			AVoxelLandRegion* Region = Pair.Value.Get();
 			Regions.Add(Region);
-			Region->SetTerrainMaterial(TerrainMaterial);
+			Region->SetTerrainMaterial(TerrainMaterial, GetSingleSurfaceTerrainMaterial(), TerrainMaterialSlotCount);
 			const bool bVisible = !State->HiddenRegions.Contains(Pair.Key.Coordinate);
 			if (TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Visibility = Region->SetHeightClipmapVisible(bVisible))
 			{

@@ -9,6 +9,7 @@ struct FVoxelLandMaterialAppearance;
 struct FVoxelLandTerrainPresentation
 {
 	TStrongObjectPtr<UMaterialInterface> Material;
+	TStrongObjectPtr<UMaterialInterface> SingleSurfaceMaterial;
 	TSharedPtr<const FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance;
 	FGuid LayoutIdentity;
 	TArray<uint8> SourceIdentity;

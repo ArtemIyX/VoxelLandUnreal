@@ -1,7 +1,10 @@
 #include "Materials/VoxelLandTerrainMaterialBuilder.h"
 
+#include "VoxelLandTerrainHandoffMaterialBuilder.h"
+
 #include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
 #include "Rendering/Materials/VoxelLandTerrainMaterial.h"
+#include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionCustom.h"
@@ -30,13 +33,13 @@ public:
 		return Expression;
 	}
 
-	static UMaterialExpressionTextureObjectParameter* AddArray(
-		UMaterial& Material, FName Parameter, UTexture2DArray* Array, EMaterialSamplerType Type)
+	static UMaterialExpressionTextureObjectParameter* AddTexture(
+		UMaterial& Material, FName Parameter, UTexture* Texture, EMaterialSamplerType Type)
 	{
 		UMaterialExpressionTextureObjectParameter* Expression =
 			Add<UMaterialExpressionTextureObjectParameter>(Material);
 		Expression->ParameterName = Parameter;
-		Expression->Texture = Array;
+		Expression->Texture = Texture;
 		Expression->SamplerType = Type;
 		return Expression;
 	}
@@ -86,19 +89,22 @@ public:
 	static constexpr int32 FirstMaterialUV = 1;
 	static constexpr int32 MaterialUVCount = 4;
 	static constexpr int32 PeriodGroupCount =
-		UVoxelLandMaterialPalette::MaxSlots / FVoxelLandTerrainMaterial::PeriodsPerParameter;
+		FVoxelLandMaterialPaletteLimits::LegacySlots / FVoxelLandTerrainMaterial::PeriodsPerParameter;
 };
 
-UMaterial* FVoxelLandTerrainMaterialBuilder::Build(UObject* Outer, FName Name, const UVoxelLandMaterialPalette& Palette)
+UMaterial* FVoxelLandTerrainMaterialBuilder::Build(
+	UObject* Outer, FName Name, const UVoxelLandMaterialPalette& Palette, bool bSingleSurface)
 {
 	if (!IsValid(Outer) || !IsValid(Palette.BaseColorArray) || !IsValid(Palette.NormalArray)
-		|| !IsValid(Palette.ORMHArray) || Palette.BakedSlots.IsEmpty())
+		|| !IsValid(Palette.ORMHArray) || Palette.BakedSlots.IsEmpty()
+		|| ((bSingleSurface || Palette.BakeVersion == UVoxelLandMaterialPalette::CurrentBakeVersion)
+			&& !IsValid(Palette.SlotMetadata)))
 	{
 		return nullptr;
 	}
 
 	UMaterial* Material = NewObject<UMaterial>(Outer, Name, RF_Transactional);
-	BuildExpressions(*Material, Palette);
+	BuildExpressions(*Material, Palette, bSingleSurface);
 	return Material;
 }
 
@@ -125,7 +131,7 @@ UMaterial* FVoxelLandTerrainMaterialBuilder::CreateSharedMaster()
 		*Material, TEXT("NeutralNormal"), FColor(128, 128, 255), TC_Normalmap, false);
 	Defaults->ORMHArray = FVoxelLandTerrainMaterialNodes::AddNeutralArray(
 		*Material, TEXT("DefaultORMH"), FColor(255, 191, 0, 128), TC_Masks, false);
-	BuildExpressions(*Material, *Defaults);
+	BuildExpressions(*Material, *Defaults, false);
 	return Material;
 }
 
@@ -169,28 +175,38 @@ UMaterial* FVoxelLandTerrainMaterialBuilder::UpdateSharedMasterAmbientOcclusion(
 	return Material;
 }
 
-void FVoxelLandTerrainMaterialBuilder::BuildExpressions(UMaterial& Material, const UVoxelLandMaterialPalette& Palette)
+void FVoxelLandTerrainMaterialBuilder::BuildExpressions(
+	UMaterial& Material, const UVoxelLandMaterialPalette& Palette, bool bSingleSurface)
 {
 	Material.SetShadingModel(MSM_DefaultLit);
 	Material.BlendMode = BLEND_Opaque;
 	Material.bTangentSpaceNormal = false;
 
 	UMaterialExpressionCustom* Custom = FVoxelLandTerrainMaterialNodes::Add<UMaterialExpressionCustom>(Material);
-	Custom->Description = TEXT("VoxelLand biplanar terrain");
+	Custom->Description =
+		bSingleSurface ? TEXT("VoxelLand single-surface terrain") : TEXT("VoxelLand biplanar terrain");
 	Custom->OutputType = CMOT_Float3;
 	Custom->IncludeFilePaths.Add(TEXT("/Plugin/VoxelLand/Private/VoxelLandTerrainMaterial.ush"));
 	AddInput(*Custom, TEXT("ColorArray"),
-		FVoxelLandTerrainMaterialNodes::AddArray(
+		FVoxelLandTerrainMaterialNodes::AddTexture(
 			Material, FVoxelLandTerrainMaterial::BaseColorParameter, Palette.BaseColorArray, SAMPLERTYPE_Color));
 	AddInput(*Custom, TEXT("NormalArray"),
-		FVoxelLandTerrainMaterialNodes::AddArray(
+		FVoxelLandTerrainMaterialNodes::AddTexture(
 			Material, FVoxelLandTerrainMaterial::NormalParameter, Palette.NormalArray, SAMPLERTYPE_Normal));
 	AddInput(*Custom, TEXT("ORMHArray"),
-		FVoxelLandTerrainMaterialNodes::AddArray(
+		FVoxelLandTerrainMaterialNodes::AddTexture(
 			Material, FVoxelLandTerrainMaterial::ORMHParameter, Palette.ORMHArray, SAMPLERTYPE_LinearColor));
-	AddMeshInputs(Material, *Custom);
+	AddMeshInputs(Material, *Custom, bSingleSurface);
 	AddAmbientOcclusionInputs(Material, *Custom);
-	AddSlotInputs(Material, *Custom, Palette);
+	if (Palette.SlotMetadata)
+	{
+		AddIndexedSlotInputs(Material, *Custom, Palette, bSingleSurface);
+		FVoxelLandTerrainHandoffMaterialBuilder::ConnectOpacityMask(Material, true);
+	}
+	else
+	{
+		AddLegacySlotInputs(Material, *Custom, Palette);
+	}
 	ConnectOutputs(Material, *Custom);
 
 	Material.PostEditChange();
@@ -204,9 +220,11 @@ void FVoxelLandTerrainMaterialBuilder::AddInput(
 	Input.Input.Connect(OutputIndex, Expression);
 }
 
-void FVoxelLandTerrainMaterialBuilder::AddMeshInputs(UMaterial& Material, UMaterialExpressionCustom& Custom)
+void FVoxelLandTerrainMaterialBuilder::AddMeshInputs(
+	UMaterial& Material, UMaterialExpressionCustom& Custom, bool bSingleSurface)
 {
-	for (int32 Index = 0; Index < FVoxelLandTerrainMaterialNodes::MaterialUVCount; ++Index)
+	const int32 BlendUVCount = bSingleSurface ? 0 : FVoxelLandTerrainMaterialNodes::MaterialUVCount;
+	for (int32 Index = 0; Index < BlendUVCount; ++Index)
 	{
 		UMaterialExpressionTextureCoordinate* UV =
 			FVoxelLandTerrainMaterialNodes::Add<UMaterialExpressionTextureCoordinate>(Material);
@@ -249,11 +267,11 @@ void FVoxelLandTerrainMaterialBuilder::AddAmbientOcclusionInputs(UMaterial& Mate
 			Material, FVoxelLandTerrainMaterial::AmbientOcclusionStrengthParameter, 1.0f));
 }
 
-void FVoxelLandTerrainMaterialBuilder::AddSlotInputs(
+void FVoxelLandTerrainMaterialBuilder::AddLegacySlotInputs(
 	UMaterial& Material, UMaterialExpressionCustom& Custom, const UVoxelLandMaterialPalette& Palette)
 {
 	FString TintInputs;
-	for (int32 Slot = 0; Slot < UVoxelLandMaterialPalette::MaxSlots; ++Slot)
+	for (int32 Slot = 0; Slot < FVoxelLandMaterialPaletteLimits::LegacySlots; ++Slot)
 	{
 		const FName Name = FVoxelLandTerrainMaterial::SlotTintContrastParameter(Slot);
 		UMaterialExpressionVectorParameter* Parameter = FVoxelLandTerrainMaterialNodes::AddVector(
@@ -280,8 +298,36 @@ void FVoxelLandTerrainMaterialBuilder::AddSlotInputs(
 			"const float4 PackedPeriods[%d] = { %s };\n"
 			"return VoxelLandShadeTerrain(ColorArray, ColorArraySampler, NormalArray, NormalArraySampler, ORMHArray, ORMHArraySampler,"
 			" float4(MeshUV1, MeshUV2), float4(MeshUV3, MeshUV4), LocalPosition, OriginHigh, OriginLow, GeometricNormal, ViewPosition,%s"),
-		UVoxelLandMaterialPalette::MaxSlots, *TintInputs, FVoxelLandTerrainMaterialNodes::PeriodGroupCount,
+		FVoxelLandMaterialPaletteLimits::LegacySlots, *TintInputs, FVoxelLandTerrainMaterialNodes::PeriodGroupCount,
 		*PeriodInputs, FVoxelLandTerrainMaterialNodes::ShaderArguments);
+}
+
+void FVoxelLandTerrainMaterialBuilder::AddIndexedSlotInputs(UMaterial& Material, UMaterialExpressionCustom& Custom,
+	const UVoxelLandMaterialPalette& Palette, bool bSingleSurface)
+{
+	AddInput(Custom, TEXT("SlotMetadata"),
+		FVoxelLandTerrainMaterialNodes::AddTexture(
+			Material, FVoxelLandTerrainMaterial::SlotMetadataParameter, Palette.SlotMetadata, SAMPLERTYPE_LinearColor));
+	AddInput(Custom, TEXT("SlotCount"),
+		FVoxelLandTerrainMaterialNodes::AddScalar(
+			Material, FVoxelLandTerrainMaterial::SlotCountParameter, static_cast<float>(Palette.BakedSlots.Num())));
+	if (bSingleSurface)
+	{
+		UMaterialExpressionScalarParameter* DrawSlot = FVoxelLandTerrainMaterialNodes::AddScalar(
+			Material, FVoxelLandTerrainMaterial::SingleSurfaceSlotParameter, 0.0f);
+		DrawSlot->bUseCustomPrimitiveData = true;
+		DrawSlot->PrimitiveDataIndex = FVoxelLandTerrainMaterial::SingleSurfaceSlotIndex;
+		AddInput(Custom, TEXT("DrawSlot"), DrawSlot);
+		Custom.Code = TEXT(
+			"return VoxelLandShadeTerrainSingle(ColorArray, ColorArraySampler, NormalArray, NormalArraySampler, ORMHArray, ORMHArraySampler,"
+			" LocalPosition, OriginHigh, OriginLow, GeometricNormal, ViewPosition, FarDistanceCm, DebugMode, MeshUV5.x,"
+			" AmbientOcclusionStrength, SlotMetadata, SlotCount, DrawSlot, WorldNormal, AO, Roughness, Metallic);");
+		return;
+	}
+	Custom.Code = TEXT(
+		"return VoxelLandShadeTerrainIndexed(ColorArray, ColorArraySampler, NormalArray, NormalArraySampler, ORMHArray, ORMHArraySampler,"
+		" float4(MeshUV1, MeshUV2), float4(MeshUV3, MeshUV4), LocalPosition, OriginHigh, OriginLow, GeometricNormal, ViewPosition,"
+		" FarDistanceCm, DebugMode, MeshUV5.x, AmbientOcclusionStrength, SlotMetadata, SlotCount, WorldNormal, AO, Roughness, Metallic);");
 }
 
 void FVoxelLandTerrainMaterialBuilder::ConnectOutputs(UMaterial& Material, UMaterialExpressionCustom& Custom)

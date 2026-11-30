@@ -26,6 +26,9 @@ public:
 	static constexpr const TCHAR* PaletteName = TEXT("DA_Palette_MeadowSlate");
 	static constexpr const TCHAR* SetupName = TEXT("DA_MaterialSetup_MeadowSlate");
 	static constexpr const TCHAR* CookPaletteName = TEXT("DA_Palette_AllSlots");
+	static constexpr const TCHAR* CookHundredPaletteName = TEXT("DA_Palette_100Slots");
+	static constexpr const TCHAR* CookSetupName = TEXT("DA_MaterialSetup_HighSlot");
+	static constexpr const TCHAR* CookWorldName = TEXT("WC_HighMaterialSlot");
 	static constexpr const TCHAR* MountainPath = TEXT("/VoxelLand/Examples/WC_MountainBiome.WC_MountainBiome");
 	static constexpr const TCHAR* RollingPath = TEXT("/VoxelLand/Examples/WC_RollingHills.WC_RollingHills");
 	static constexpr const TCHAR* DensityPath = TEXT("/VoxelLand/Examples/DA_DirectDensityWorld.DA_DirectDensityWorld");
@@ -137,14 +140,34 @@ public:
 			TEXT("Assign and save Material Setup on the shipped Mountain Biome"), Save(*Mountain, false));
 	}
 
-	static void PopulateAllSlots(UVoxelLandMaterialPalette& Palette)
+	static bool SaveHighSlotWorld(UVoxelLandMaterialPalette& Palette)
+	{
+		UVoxelLandWorldConfig* Rolling = LoadObject<UVoxelLandWorldConfig>(nullptr, RollingPath);
+		if (!Rolling)
+		{
+			return false;
+		}
+		UVoxelLandMaterialSetup* Setup = CreateAsset<UVoxelLandMaterialSetup>(CookRoot, CookSetupName);
+		Setup->Palette = &Palette;
+		FVoxelLandMaterialRule& Rule = Setup->Rules.AddDefaulted_GetRef();
+		Rule.SurfaceId = Palette.Surfaces.Last()->SurfaceId;
+		Rule.Threshold = -1000000.0;
+		UVoxelLandWorldConfig* Config = DuplicateConfig(*Rolling, CookWorldName, CookRoot);
+		Config->WorldExtent = EVoxelLandWorldExtent::Infinite;
+		Config->bGlobalErosion = false;
+		Config->MaterialGraph.Reset();
+		Config->MaterialSetup = Setup;
+		return Save(*Setup) && Save(*Config);
+	}
+
+	static void PopulateSlots(UVoxelLandMaterialPalette& Palette, const int32 Slots)
 	{
 		UTexture2D* Color = NewObject<UTexture2D>(&Palette, TEXT("Albedo"));
 		UTexture2D* Normal = NewObject<UTexture2D>(&Palette, TEXT("Normal"));
 		UTexture2D* ORMH = NewObject<UTexture2D>(&Palette, TEXT("ORMH"));
 		BuildTextures(*Color, *Normal, *ORMH, false);
-		Palette.Surfaces.Reserve(UVoxelLandMaterialPalette::MaxSlots);
-		for (int32 Index = 0; Index < UVoxelLandMaterialPalette::MaxSlots; ++Index)
+		Palette.Surfaces.Reserve(Slots);
+		for (int32 Index = 0; Index < Slots; ++Index)
 		{
 			const FName Name(*FString::Printf(TEXT("Surface_%02d"), Index));
 			UVoxelLandSurfaceMaterial* Surface = NewObject<UVoxelLandSurfaceMaterial>(&Palette, Name);
@@ -153,15 +176,17 @@ public:
 			Surface->Normal = Normal;
 			Surface->ORMH = ORMH;
 			Surface->TilePeriodCm = 192.0 + 17.0 * Index;
-			Surface->Tint = FLinearColor(1.f - 0.01f * Index, 0.55f + 0.01f * Index, 1.f);
+			const float Alpha = static_cast<float>(Index) / (UVoxelLandMaterialPalette::MaxSlots - 1);
+			Surface->Tint = FLinearColor(1.f - 0.9f * Alpha, 0.55f + 0.35f * Alpha, 1.f - 0.8f * Alpha);
 			Palette.Surfaces.Add(Surface);
 		}
 	}
 
 private:
-	static UVoxelLandWorldConfig* DuplicateConfig(UVoxelLandWorldConfig& Src, const TCHAR* Name)
+	static UVoxelLandWorldConfig* DuplicateConfig(
+		UVoxelLandWorldConfig& Src, const TCHAR* Name, const TCHAR* Root = ExampleRoot)
 	{
-		const FString PackageName = FString(ExampleRoot) + Name;
+		const FString PackageName = FString(Root) + Name;
 		UVoxelLandWorldConfig* Config =
 			DuplicateObject<UVoxelLandWorldConfig>(&Src, CreatePackage(*PackageName), FName(Name));
 		Config->SetFlags(RF_Public | RF_Standalone | RF_Transactional);
@@ -276,7 +301,8 @@ bool FVoxelLandTerrainMaterialExamplesTest::RunTest(const FString& Parameters)
 		AddError(Error.ToString());
 		return false;
 	}
-	TestFalse(TEXT("Example bake is current"), Palette->IsBakeStale());
+	TestEqual(TEXT("A shipped palette without a single-surface bake requests rebaking"), Palette->IsBakeStale(),
+		!Palette->HasSingleSurfaceBake());
 	TestEqual(TEXT("Example contains two independently editable surfaces"), Palette->Surfaces.Num(), 2);
 	TestEqual(TEXT("Example contains height and slope rules"), Setup->Rules.Num(), 2);
 	TestEqual(TEXT("Mountain Biome points to the example setup"), Mountain->MaterialSetup.ToSoftObjectPath(),
@@ -312,22 +338,36 @@ bool FVoxelLandTerrainMaterialAllSlotsTest::RunTest(const FString& Parameters)
 		AddError(TEXT("The cook fixture already exists. Existing files were left intact."));
 		return false;
 	}
-	TStrongObjectPtr<UVoxelLandMaterialPalette> Palette(
-		bSave ? FBuilder::CreateAsset<UVoxelLandMaterialPalette>(FBuilder::CookRoot, FBuilder::CookPaletteName)
-			  : NewObject<UVoxelLandMaterialPalette>(GetTransientPackage(), NAME_None, RF_Transient));
-	FBuilder::PopulateAllSlots(*Palette);
-	FText Error;
-	if (!FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error) || !Palette->ValidateBake(Error))
+	const struct
 	{
-		AddError(Error.ToString());
-		return false;
-	}
-	TestEqual(TEXT("All 32 palette entries are baked"), Palette->BakedSlots.Num(), UVoxelLandMaterialPalette::MaxSlots);
-	TestEqual(TEXT("Final slot resolves to its own source surface"), Palette->BakedSlots.Last().SurfaceId,
-		Palette->Surfaces.Last()->SurfaceId);
-	if (bSave)
+		const TCHAR* AssetName;
+		int32 SlotCount;
+	} Fixtures[] = {
+		{FBuilder::CookHundredPaletteName, 100}, {FBuilder::CookPaletteName, UVoxelLandMaterialPalette::MaxSlots}};
+	for (const auto& Fixture : Fixtures)
 	{
-		TestTrue(TEXT("Save the opt-in 32-slot cook fixture"), FBuilder::Save(*Palette));
+		TStrongObjectPtr<UVoxelLandMaterialPalette> Palette(
+			bSave ? FBuilder::CreateAsset<UVoxelLandMaterialPalette>(FBuilder::CookRoot, Fixture.AssetName)
+				  : NewObject<UVoxelLandMaterialPalette>(GetTransientPackage(), NAME_None, RF_Transient));
+		FBuilder::PopulateSlots(*Palette, Fixture.SlotCount);
+		FText Error;
+		if (!FVoxelLandMaterialPaletteBaker::Bake(*Palette, Error) || !Palette->ValidateBake(Error))
+		{
+			AddError(FString::Printf(TEXT("%s: %s"), Fixture.AssetName, *Error.ToString()));
+			return false;
+		}
+		TestEqual(TEXT("All fixture palette entries are baked"), Palette->BakedSlots.Num(), Fixture.SlotCount);
+		TestEqual(TEXT("Final slot resolves to its own source surface"), Palette->BakedSlots.Last().SurfaceId,
+			Palette->Surfaces.Last()->SurfaceId);
+		if (bSave && !TestTrue(Fixture.AssetName, FBuilder::Save(*Palette)))
+		{
+			return false;
+		}
+		if (bSave && Fixture.SlotCount == UVoxelLandMaterialPalette::MaxSlots)
+		{
+			TestTrue(
+				TEXT("Save the infinite Height fixture that selects slot 127"), FBuilder::SaveHighSlotWorld(*Palette));
+		}
 	}
 	return true;
 }

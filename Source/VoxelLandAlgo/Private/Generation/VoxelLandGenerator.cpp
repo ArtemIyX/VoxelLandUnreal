@@ -8,6 +8,7 @@
 #include "Generation/VoxelLandM5ChunkFootprint.h"
 #include "Generation/VoxelLandM5Budget.h"
 #include "Generation/VoxelLandM5BudgetLease.h"
+#include "Generation/VoxelLandM6FilterPlan.h"
 #include "Data/Structs/VoxelLandM5ChunkFootprint.h"
 #include "Data/Structs/VoxelLandM4UnlimitedConfig.h"
 #include "Data/Structs/VoxelLandM4SmoothSettings.h"
@@ -409,6 +410,11 @@ FVoxelLandError FVoxelLandGenerator::CreateM4HeightField(const FVoxelLandGenerat
 FVoxelLandError FVoxelLandGenerator::CreateM4Unlimited(const FVoxelLandGeneratorSettings& Settings,
 	const FVoxelLandM4UnlimitedConfig& Config, TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator)
 {
+	if (Settings.M6Spheres.IsActive())
+	{
+		return FVoxelLandGeneratorValidation::Fail(EVoxelLandErrorCode::InvalidParameter,
+			TEXT("M6 local terrain requires the ordered stamp-list settings"));
+	}
 	if ((Config.Overhang.Displacement.bEnabled && Config.Overhang.Displacement.AmplitudeQ8 != 0
 			&& !VoxelLandM4FixedLattice::IsShapingFrequencySupported(Config.Overhang.FrequencyPerCm))
 		|| (Config.HeightDetail.bEnabled && Config.HeightDetail.AmplitudeQ8 != 0
@@ -472,15 +478,42 @@ FVoxelLandError FVoxelLandGenerator::CreateM4Unlimited(const FVoxelLandGenerator
 			return Error;
 		}
 	}
+	// The chunk-local backend produces the M4 baseline using only these inputs.
+	FVoxelLandGeneratorSettings LocalSettings = Settings;
+	LocalSettings.M6Spheres = {};
+	LocalSettings.M6Stamps = {};
+	LocalSettings.M6Filters = {};
+	LocalSettings.M6Redistance = {};
 	TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Result;
-	if (FVoxelLandError Error = CreateInternal(Settings, nullptr, false, nullptr, Result))
+	if (FVoxelLandError Error = CreateInternal(LocalSettings, nullptr, false, nullptr, Result))
 	{
 		return Error;
 	}
 	// CreateInternal allocates a mutable object; no reference has been published.
 	TSharedPtr<FVoxelLandGenerator, ESPMode::ThreadSafe> Mutable = ConstCastSharedPtr<FVoxelLandGenerator>(Result);
+	if (Settings.M6Stamps.IsActive())
+	{
+		if (const FVoxelLandError Error = Mutable->InitializeM6Stamps(Settings.M6Stamps, Size))
+		{
+			return Error;
+		}
+	}
+	if (Settings.M6Filters.IsActive())
+	{
+		if (const FVoxelLandError Error = Mutable->InitializeM6Filters(Settings.M6Filters, Size))
+		{
+			return Error;
+		}
+	}
+	if (Settings.M6Redistance.bEnabled)
+	{
+		if (const FVoxelLandError Error = Mutable->InitializeM6Redistance(Settings.M6Redistance, Size))
+		{
+			return Error;
+		}
+	}
 	Mutable->M4Unlimited = MakeShared<FVoxelLandM4UnlimitedConfig, ESPMode::ThreadSafe>(Config);
-	Mutable->M4UnlimitedSettings = MakeShared<FVoxelLandGeneratorSettings, ESPMode::ThreadSafe>(Settings);
+	Mutable->M4UnlimitedSettings = MakeShared<FVoxelLandGeneratorSettings, ESPMode::ThreadSafe>(MoveTemp(LocalSettings));
 	OutGenerator = MoveTemp(Result);
 	return {};
 }
@@ -545,6 +578,20 @@ FVoxelLandError FVoxelLandGenerator::CreateInternal(const FVoxelLandGeneratorSet
 	const FVoxelLandM4OverhangConfig* Overhang,
 	TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator, TFunctionRef<bool()>* IsCancelled)
 {
+	const bool bLegacySpheres = Settings.M6Spheres.IsActive();
+	const bool bGenericStamps = Settings.M6Stamps.IsActive();
+	const bool bRegionFilters = Settings.M6Filters.IsActive();
+	const bool bRedistance = Settings.M6Redistance.bEnabled;
+	if (bLegacySpheres && bGenericStamps)
+	{
+		return FVoxelLandGeneratorValidation::Fail(EVoxelLandErrorCode::InvalidParameter,
+			TEXT("Only one M6 stamp list can be active"));
+	}
+	if ((bLegacySpheres || bGenericStamps || bRegionFilters || bRedistance) && (!HeightGrid || IsCancelled))
+	{
+		return FVoxelLandGeneratorValidation::Fail(EVoxelLandErrorCode::InvalidParameter,
+			TEXT("M6 settings require an ordinary supported M4 generator"));
+	}
 	OutGenerator.Reset();
 	if (IsInGameThread())
 	{
@@ -567,6 +614,34 @@ FVoxelLandError FVoxelLandGenerator::CreateInternal(const FVoxelLandGeneratorSet
 	TSharedPtr<FVoxelLandGenerator, ESPMode::ThreadSafe> Result = MakeShareable(new FVoxelLandGenerator);
 	Result->Program = Program;
 	Result->M4HeightGrid = MoveTemp(HeightGrid);
+	if (bLegacySpheres)
+	{
+		if (const FVoxelLandError Error = Result->InitializeM6Spheres(Settings.M6Spheres))
+		{
+			return Error;
+		}
+	}
+	if (bGenericStamps)
+	{
+		if (const FVoxelLandError Error = Result->InitializeM6Stamps(Settings.M6Stamps, Profile.VoxelSizeCm))
+		{
+			return Error;
+		}
+	}
+	if (bRegionFilters)
+	{
+		if (const FVoxelLandError Error = Result->InitializeM6Filters(Settings.M6Filters, Profile.VoxelSizeCm))
+		{
+			return Error;
+		}
+	}
+	if (bRedistance)
+	{
+		if (const FVoxelLandError Error = Result->InitializeM6Redistance(Settings.M6Redistance, Profile.VoxelSizeCm))
+		{
+			return Error;
+		}
+	}
 	Result->bM4FixedLatticeShaping = Result->M4HeightGrid.IsValid() && Settings.bM4FixedLatticeShaping;
 	Result->bM4NormalizeSlope = bNormalizeSlope;
 	if (Overhang)
@@ -1403,6 +1478,14 @@ FVoxelLandError FVoxelLandGenerator::GenerateChunkCancellable(const FVoxelLandCh
 	FVoxelLandWorkerContext& Worker, TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk,
 	TFunctionRef<bool()> IsCancelled) const
 {
+	if (!M6Filters.IsEmpty() || M6RedistanceBand > 0)
+	{
+		const FVoxelLandM6FilterPlan Plan = MakeM6FilterPlan(Key);
+		if (Plan.IsActive())
+		{
+			return GenerateM6ProcessedChunk(Key, Plan, Worker, OutChunk, IsCancelled);
+		}
+	}
 	if (M4Unlimited)
 	{
 		if (IsInGameThread())
@@ -1416,7 +1499,9 @@ FVoxelLandError FVoxelLandGenerator::GenerateChunkCancellable(const FVoxelLandCh
 			return FVoxelLandGeneratorValidation::Fail(EVoxelLandErrorCode::InvalidContext,
 				TEXT("M4 local worker belongs to a different generator or thread"));
 		}
-		return VoxelLandM4Unlimited::GenerateChunk(*M4UnlimitedSettings, *M4Unlimited, Key, OutChunk, IsCancelled);
+		return M6Stamps.IsEmpty()
+			? VoxelLandM4Unlimited::GenerateChunk(*M4UnlimitedSettings, *M4Unlimited, Key, OutChunk, IsCancelled)
+			: GenerateM4LocalChunkWithStamps(Key, Worker, OutChunk, IsCancelled);
 	}
 	if (Program->GetData().ExternalFilterIndex != INDEX_NONE)
 	{
@@ -1431,6 +1516,14 @@ FVoxelLandError FVoxelLandGenerator::GenerateChunkCancellable(const FVoxelLandCh
 
 FVoxelLandError FVoxelLandGenerator::ValidateM4ChunkDemand(const FVoxelLandChunkKey& Key) const
 {
+	if (!M6Filters.IsEmpty() || M6RedistanceBand > 0)
+	{
+		const FVoxelLandM6FilterPlan Plan = MakeM6FilterPlan(Key);
+		if (Plan.IsActive())
+		{
+			return ValidateM6FilterDemand(Key, Plan);
+		}
+	}
 	if (M4Unlimited)
 	{
 		return VoxelLandM4Unlimited::ValidateChunkDemand(Key, Profile.VoxelSizeCm);
@@ -1506,7 +1599,7 @@ FVoxelLandError FVoxelLandGenerator::ValidateM4Footprint(const FVoxelLandChunkKe
 		return FVoxelLandGeneratorValidation::Fail(
 			EVoxelLandErrorCode::NonFiniteCoordinate, TEXT("M4 height-field Z exceeds the fixed-point range"));
 	}
-	return {};
+	return bM6LegacySphereEnvelope ? ValidateM6SphereFootprint(Key) : FVoxelLandError{};
 }
 
 FVoxelLandError FVoxelLandGenerator::GenerateM4Density(const FVoxelLandChunkKey& Key, int32 Axis, int32 Offset,
@@ -1786,19 +1879,7 @@ FVoxelLandError FVoxelLandGenerator::GeneratePureChunkCancellable(const FVoxelLa
 		{
 			return Error;
 		}
-		if (IsCancelled())
-		{
-			return FVoxelLandGeneratorValidation::Fail(
-				EVoxelLandErrorCode::Cancelled, TEXT("Chunk generation cancelled"));
-		}
-		Chunk->Hash = Worker.Impl->HashChunkDensity(Chunk->Density);
-		if (IsCancelled())
-		{
-			return FVoxelLandGeneratorValidation::Fail(
-				EVoxelLandErrorCode::Cancelled, TEXT("Chunk generation cancelled"));
-		}
-		OutChunk = MoveTemp(Chunk);
-		return {};
+			return FinalizeDensityChunk(Chunk.ToSharedRef(), Worker, OutChunk, IsCancelled);
 	}
 	FVector3f Positions[FVoxelLandGeneratorValidation::BatchSize];
 	TArray<int16> Batch;

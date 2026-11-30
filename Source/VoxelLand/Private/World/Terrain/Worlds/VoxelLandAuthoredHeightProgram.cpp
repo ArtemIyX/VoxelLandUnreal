@@ -108,13 +108,15 @@ bool VoxelLandM4Preparation::ValidateAuthoredHeight(const FVoxelLandM4WorldSnaps
 }
 
 TArray<uint8> VoxelLandAuthoredHeightProgram::BuildPrepassKey(
-	const FVoxelLandM4WorldSnapshot& S, const FVoxelLandProgram& Program)
+	const FVoxelLandM4WorldSnapshot& S, const FVoxelLandProgram& Program, bool bActiveStagesOnly)
 {
+	const bool bIncludeErosion = !bActiveStagesOnly || S.Domain.bGlobalErosion;
 	FCanonicalWriter W;
 	W.U32(0x484c5656);
 	W.U32(1);
 	const int64 Wide[] = {S.Seed, S.Domain.OriginXCm, S.Domain.OriginYCm, S.Domain.GridSpacingCm,
-		S.Erosion.CapacityMaxQ8, S.Erosion.TalusQ8, S.Erosion.MaxTransferQ8};
+		bIncludeErosion ? S.Erosion.CapacityMaxQ8 : 0, bIncludeErosion ? S.Erosion.TalusQ8 : 0,
+		bIncludeErosion ? S.Erosion.MaxTransferQ8 : 0};
 	for (const int64 V : Wide)
 	{
 		W.U32(uint32(V));
@@ -122,9 +124,11 @@ TArray<uint8> VoxelLandAuthoredHeightProgram::BuildPrepassKey(
 	}
 	const uint32 Values[] = {S.AuthoredHeightOutputId.A, S.AuthoredHeightOutputId.B, S.AuthoredHeightOutputId.C,
 		S.AuthoredHeightOutputId.D, uint32(S.HeightScaleCm), uint32(S.BaseHeightQ8), uint32(S.Domain.CellsX),
-		uint32(S.Domain.CellsY), uint32(S.Domain.bGlobalErosion), S.ErosionStageId.A, S.ErosionStageId.B,
-		S.ErosionStageId.C, S.ErosionStageId.D, uint32(S.ErosionSalt), uint32(S.DropletCount),
-		uint32(S.Erosion.MaxSteps), uint32(S.Erosion.ThermalIterations)};
+		uint32(S.Domain.CellsY), uint32(S.Domain.bGlobalErosion), bIncludeErosion ? S.ErosionStageId.A : 0u,
+		bIncludeErosion ? S.ErosionStageId.B : 0u, bIncludeErosion ? S.ErosionStageId.C : 0u,
+		bIncludeErosion ? S.ErosionStageId.D : 0u, bIncludeErosion ? uint32(S.ErosionSalt) : 0u,
+		bIncludeErosion ? uint32(S.DropletCount) : 0u, bIncludeErosion ? uint32(S.Erosion.MaxSteps) : 0u,
+		bIncludeErosion ? uint32(S.Erosion.ThermalIterations) : 0u};
 	for (const uint32 V : Values)
 	{
 		W.U32(V);

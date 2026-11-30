@@ -1,4 +1,5 @@
 #include "World/VoxelLandWorld.h"
+#include "VoxelLandWorldGenerationEvidence.h"
 #include "World/Terrain/Worlds/VoxelLandTerrainPreparation.h"
 #include "World/Terrain/Worlds/VoxelLandAuthoredHeightProgram.h"
 #include "World/Terrain/Heightfield/VoxelLandTerrainPrepassCoordinator.h"
@@ -46,6 +47,7 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 #include "Modules/ModuleManager.h"
+#include "ProfilingDebugging/CountersTrace.h"
 #include "UObject/StrongObjectPtr.h"
 #if PLATFORM_WINDOWS
 #include "Windows/WindowsHWrapper.h"
@@ -60,15 +62,18 @@
 #include "Materials/MaterialInterface.h"
 #endif
 
+TRACE_DECLARE_MEMORY_COUNTER(VoxelFinitePrepassReserved, TEXT("VoxelLand/FinitePrepassReservedBytes"));
+
 class FVoxelLandWorldSettingsInitInternals final
 {
 public:
 #if !UE_SERVER
 
 #endif
-	static void CopyOverrides(TConstArrayView<FVoxelLandParameterOverride> Overrides,
+	static int32 CopyOverrides(TConstArrayView<FVoxelLandParameterOverride> Overrides,
 		const FVoxelLandGraphSnapshot& Snapshot, const FVoxelLandProgram& Program, FVoxelLandZoneProfile& Profile)
 	{
+		int32 Applied = 0;
 		for (const FVoxelLandParameterOverride& Override : Overrides)
 		{
 			const FVoxelLandGraphParameter* Parameter =
@@ -94,7 +99,9 @@ public:
 					Profile.BoolOverrides.Add(Parameter->Name, Override.BoolValue);
 					break;
 			}
+			++Applied;
 		}
+		return Applied;
 	}
 
 	static bool OverridesEqual(
@@ -124,6 +131,7 @@ public:
 		virtual TOptional<TSoftObjectPtr<UVoxelLandMaterialSetup>> GetPresentationSetup() const { return {}; }
 		virtual UVoxelLandWorldConfig* GetWorldConfig() const { return nullptr; }
 		virtual void ApplyDemand(AVoxelLandWorld&) const = 0;
+		virtual FVoxelLandGenerationEvidence CaptureEvidence(const FVoxelLandGenerator&) const { return {}; }
 		virtual TOptional<FVoxelLandChunkKey> GetStartup() const { return {}; }
 #if WITH_EDITOR
 		virtual bool References(const UObject* Object) const = 0;
@@ -144,11 +152,12 @@ public:
 	public:
 		FSettingsInitializationRequest(UVoxelLandWorldConfig& Settings, FVoxelLandGraphSnapshot&& InSnapshot,
 			const FVoxelLandSerializedProgram& InPayload, FVoxelLandZoneProfile&& InProfile,
-			const FIntVector* InStartup, bool bInCompileProjection)
+			const FIntVector* InStartup, bool bInCompileProjection, bool bInRequireAppliedOverrides)
 			: WeakSettings(&Settings)
 			, WeakGraph(Settings.Graph)
 			, OutputId(Settings.TerrainOutputId)
 			, bCompileProjection(bInCompileProjection)
+			, bRequireAppliedOverrides(bInRequireAppliedOverrides)
 			, Snapshot(MoveTemp(InSnapshot))
 			, Payload(InPayload)
 			, Profile(MoveTemp(InProfile))
@@ -268,7 +277,12 @@ public:
 			Settings.Program = Program;
 			Settings.WorldSeed = Seed;
 			Settings.Profile = Profile;
-			CopyOverrides(Overrides, Snapshot, *Program, Settings.Profile);
+			const int32 Applied = CopyOverrides(Overrides, Snapshot, *Program, Settings.Profile);
+			if (bRequireAppliedOverrides && Applied != Overrides.Num())
+			{
+				OutError = TEXT("The selected terrain output does not consume every descriptor override.");
+				return;
+			}
 			Settings.DirectDensityBounds = DensityBounds;
 			if (FVoxelLandError Failure = FVoxelLandGenerator::Create(Settings, OutGenerator))
 			{
@@ -276,11 +290,17 @@ public:
 			}
 		}
 
+		FVoxelLandGenerationEvidence CaptureEvidence(const FVoxelLandGenerator& Generator) const override
+		{
+			return FVoxelLandWorldGenerationEvidence::CaptureDirect(Generator);
+		}
+
 	private:
 		TWeakObjectPtr<UVoxelLandWorldConfig> WeakSettings;
 		TWeakObjectPtr<UVoxelLandTerrainGraph> WeakGraph;
 		FGuid OutputId;
 		bool bCompileProjection = false;
+		bool bRequireAppliedOverrides = false;
 		FVoxelLandGraphSnapshot Snapshot;
 		FVoxelLandSerializedProgram Payload;
 		FVoxelLandZoneProfile Profile;
@@ -331,6 +351,7 @@ public:
 			FM4BudgetState& State = M4BudgetState();
 			FScopeLock Lock(&State.Mutex);
 			State.Reserved -= Bytes;
+			TRACE_COUNTER_SET(VoxelFinitePrepassReserved, State.Reserved);
 		}
 	};
 
@@ -420,6 +441,7 @@ public:
 			return nullptr;
 		}
 		State.Reserved += FM4GridReservation::Bytes;
+		TRACE_COUNTER_SET(VoxelFinitePrepassReserved, State.Reserved);
 		return MakeShared<FM4GridReservation, ESPMode::ThreadSafe>();
 	}
 
@@ -639,8 +661,8 @@ public:
 #if WITH_EDITOR
 		bool References(const UObject* Object) const override
 		{
-			if (Object == WeakConfig.Get() || Object == WeakDefinition.Get() || Object == AuthoredGraph.Get() || Object == Continental.Get()
-				|| Object == Mountain.Get() || Object == Peaks.Get())
+			if (Object == WeakConfig.Get() || Object == WeakDefinition.Get() || Object == AuthoredGraph.Get()
+				|| Object == Continental.Get() || Object == Mountain.Get() || Object == Peaks.Get())
 			{
 				return true;
 			}
@@ -656,8 +678,8 @@ public:
 
 		bool ReferencesPackage(const UPackage* Package) const override
 		{
-			const UObject* Objects[] = {
-				WeakConfig.Get(), WeakDefinition.Get(), AuthoredGraph.Get(), Continental.Get(), Mountain.Get(), Peaks.Get()};
+			const UObject* Objects[] = {WeakConfig.Get(), WeakDefinition.Get(), AuthoredGraph.Get(), Continental.Get(),
+				Mountain.Get(), Peaks.Get()};
 			for (const UObject* Object : Objects)
 			{
 				if (Object && Object->GetOutermost() == Package)
@@ -730,8 +752,7 @@ public:
 		}
 
 	private:
-		bool ValidateStartup(
-			const FVoxelLandGenerator& Generator, const TAtomic<bool>& Cancel, FString& OutError) const
+		bool ValidateStartup(const FVoxelLandGenerator& Generator, const TAtomic<bool>& Cancel, FString& OutError) const
 		{
 			for (int32 Z = -Snapshot.VerticalRadius; Z <= Snapshot.VerticalRadius; ++Z)
 			{
@@ -763,10 +784,19 @@ public:
 			return true;
 		}
 
+		FVoxelLandGenerationEvidence CaptureEvidence(const FVoxelLandGenerator& Generator) const override
+		{
+			return FVoxelLandWorldGenerationEvidence::CaptureHeight(Snapshot, Generator);
+		}
+
 		bool EncodeM6Identity(const FVoxelLandGenerator& Generator, TArray<uint8>& Identity, FString& Error) const
 		{
 			FVoxelLandM4IdentityRecord Baseline;
-			if (!VoxelLandM4WorldIdentity::Capture(Snapshot, Baseline, Error))
+			if (Snapshot.AuthoredHeightOutputId.IsValid())
+			{
+				VoxelLandM4WorldIdentity::CapturePreparedAuthoredHeight(Snapshot, Generator.GetProgram(), Baseline);
+			}
+			else if (!VoxelLandM4WorldIdentity::Capture(Snapshot, Baseline, Error))
 			{
 				return false;
 			}
@@ -803,7 +833,6 @@ public:
 		TSharedPtr<const FVoxelLandWorldSourceSnapshot, ESPMode::ThreadSafe> DefinitionSource;
 		TOptional<FVoxelLandM6WorldOverlay> Overlay;
 	};
-
 };
 
 void VoxelLandM4Preparation::StartCoordinator()
@@ -1029,7 +1058,8 @@ private:
 		}
 		TSharedPtr<FM4PrepassCoordinator, ESPMode::ThreadSafe> Coordinator;
 		{
-			FVoxelLandWorldSettingsInitInternals::FM4BudgetState& State = FVoxelLandWorldSettingsInitInternals::M4BudgetState();
+			FVoxelLandWorldSettingsInitInternals::FM4BudgetState& State =
+				FVoxelLandWorldSettingsInitInternals::M4BudgetState();
 			FScopeLock Lock(&State.Mutex);
 			Coordinator = State.Coordinator;
 		}
@@ -1087,7 +1117,8 @@ bool VoxelLandM4Preparation::Prepare(const FVoxelLandM4WorldSnapshot& Snapshot,
 {
 	if (Snapshot.AuthoredHeightOutputId.IsValid())
 	{
-		return FVoxelLandAuthoredHeightPreparation::Prepare(Snapshot, Lease, IsCancelled, OutGenerator, OutError, Overlay);
+		return FVoxelLandAuthoredHeightPreparation::Prepare(
+			Snapshot, Lease, IsCancelled, OutGenerator, OutError, Overlay);
 	}
 	if (!VoxelLandM4HeightStageValidation::Validate(Snapshot, OutError))
 	{
@@ -1373,9 +1404,187 @@ public:
 	TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;
 	FString Error;
 	TArray<uint8> M6Identity;
+	TOptional<FVoxelLandWorldDescriptor> Descriptor;
+	FVoxelLandGenerationEvidence Evidence;
+	TStrongObjectPtr<UVoxelLandWorldConfig> RetainedConfig;
+
+	void CaptureEvidence()
+	{
+		if (!Cancel->Load() && Generator && Descriptor.IsSet())
+		{
+			Evidence = Request->CaptureEvidence(*Generator);
+		}
+	}
 };
 
+class FVoxelLandDescriptorStartupChecks final
+{
+public:
+	static bool AcceptOverrides(
+		const UVoxelLandWorldConfig& Recipe, TConstArrayView<FVoxelLandParameterOverride> Overrides, FString& Error)
+	{
+		if (Overrides.IsEmpty())
+		{
+			return true;
+		}
+		if (!Recipe.IsDirectDensity() || !IsValid(Recipe.Graph.Get()))
+		{
+			Error = TEXT("This terrain recipe does not support generation overrides.");
+			return false;
+		}
+		for (const FVoxelLandParameterOverride& Override : Overrides)
+		{
+			const FVoxelLandGraphParameter* Parameter = Recipe.Graph->Parameters.FindByPredicate(
+				[&Override](const FVoxelLandGraphParameter& Entry) { return Entry.Id == Override.ParameterId; });
+			if (!Parameter || Parameter->Type != Override.Type || !IsInRange(*Parameter, Override))
+			{
+				Error = FString::Printf(
+					TEXT("Unsupported override %s for the resolved terrain recipe."), *Override.ParameterId.ToString());
+				return false;
+			}
+		}
+		return true;
+	}
+
+private:
+	static bool IsInRange(const FVoxelLandGraphParameter& Parameter, const FVoxelLandParameterOverride& Override)
+	{
+		if (!Parameter.bHasRange)
+		{
+			return true;
+		}
+		if (Override.Type == EVoxelLandGraphValueType::Float)
+		{
+			return Override.FloatValue >= Parameter.FloatMin && Override.FloatValue <= Parameter.FloatMax;
+		}
+		if (Override.Type == EVoxelLandGraphValueType::Int32)
+		{
+			return Override.IntValue >= Parameter.IntMin && Override.IntValue <= Parameter.IntMax;
+		}
+		return true;
+	}
+};
+
+TOptional<FVoxelLandWorldDescriptor> AVoxelLandWorld::GetAppliedWorldDescriptor() const
+{
+	check(IsInGameThread());
+	return State ? State->AppliedDescriptor : TOptional<FVoxelLandWorldDescriptor>();
+}
+
+TOptional<FVoxelLandGenerationEvidence> AVoxelLandWorld::GetGenerationEvidence() const
+{
+	check(IsInGameThread());
+	return State ? State->GenerationEvidence : TOptional<FVoxelLandGenerationEvidence>();
+}
+
+int64 AVoxelLandWorld::GetFinitePrepassReservedBytes()
+{
+	FVoxelLandWorldSettingsInitInternals::FM4BudgetState& State = FVoxelLandWorldSettingsInitInternals::M4BudgetState();
+	FScopeLock Lock(&State.Mutex);
+	return State.Reserved;
+}
+
 bool AVoxelLandWorld::InitializeFromConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk)
+{
+	check(IsInGameThread());
+	LastDescriptorValidation = EVoxelLandDescriptorValidation::Success;
+	if (!IsValid(Config) || bIsEditorTerrainPreview)
+	{
+		return InitializeResolvedConfig(Config, StartupChunk, nullptr, false);
+	}
+	FVoxelLandWorldDescriptor Local;
+	Local.WorldInstanceId = FGuid::NewGuid();
+	Local.Generation = 1;
+	Local.RecipeId = TEXT("local.world");
+	Local.SeedBits = uint64(Config->Seed);
+	if (Config->IsDirectDensity())
+	{
+		Local.Overrides = Config->Overrides;
+	}
+	FString Problem;
+	const bool bRepresentable = Local.Canonicalize(Problem) == EVoxelLandDescriptorValidation::Success;
+	return InitializeResolvedConfig(Config, StartupChunk, bRepresentable ? &Local : nullptr, false);
+}
+
+bool AVoxelLandWorld::InitializeFromDescriptor(
+	UVoxelLandWorldConfig* ResolvedRecipe, const FVoxelLandWorldDescriptor& Descriptor, FIntVector StartupChunk)
+{
+	check(IsInGameThread());
+	LastDescriptorValidation = Descriptor.Validate(LastInitializationError);
+	if (LastDescriptorValidation != EVoxelLandDescriptorValidation::Success)
+	{
+		return false;
+	}
+	if (!IsValid(ResolvedRecipe))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::InvalidRecipe;
+		LastInitializationError = TEXT("The VoxelLand descriptor recipe is missing.");
+		return false;
+	}
+	if (Descriptor.ExpectedEvidence.Version != 0
+		&& (Descriptor.ExpectedEvidence.TerrainSource != ResolvedRecipe->TerrainSource
+			|| Descriptor.ExpectedEvidence.WorldExtent != ResolvedRecipe->WorldExtent))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::EvidenceMismatch;
+		LastInitializationError = TEXT("Resolved recipe terrain source or extent does not match the descriptor.");
+		return false;
+	}
+	if (!FVoxelLandDescriptorStartupChecks::AcceptOverrides(
+			*ResolvedRecipe, Descriptor.Overrides, LastInitializationError))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::UnsupportedRecipeOverride;
+		return false;
+	}
+	FVoxelLandWorldDescriptor Canonical = Descriptor;
+	LastDescriptorValidation = Canonical.Canonicalize(LastInitializationError);
+	if (LastDescriptorValidation != EVoxelLandDescriptorValidation::Success)
+	{
+		return false;
+	}
+	UWorld* const RecipeWorld = GetWorld();
+	if (!IsValid(RecipeWorld) || RecipeWorld->bIsTearingDown || bLifecycleEnded || IsActorBeingDestroyed()
+		|| HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed) || (!HasActorBegunPlay() && !bIsEditorTerrainPreview))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::InvalidRecipe;
+		LastInitializationError = TEXT("World actor is not ready for descriptor initialization.");
+		return false;
+	}
+	const uint64 PreviousEpoch = ConfigurationEpoch;
+	const TStrongObjectPtr<UVoxelLandWorldConfig> RecipeGuard(ResolvedRecipe);
+	const FName FrozenName = MakeUniqueObjectName(this, ResolvedRecipe->GetClass(), TEXT("ResolvedTerrainRecipe"));
+	const TStrongObjectPtr<UVoxelLandWorldConfig> Frozen(
+		DuplicateObject<UVoxelLandWorldConfig>(RecipeGuard.Get(), this, FrozenName));
+	// PostDuplicate and object-load callbacks can replace or tear down this request.
+	if (ConfigurationEpoch != PreviousEpoch || GetWorld() != RecipeWorld || !IsValid(RecipeWorld)
+		|| RecipeWorld->bIsTearingDown || bLifecycleEnded || IsActorBeingDestroyed()
+		|| HasAnyFlags(RF_BeginDestroyed | RF_FinishDestroyed)
+		|| LastDescriptorValidation != EVoxelLandDescriptorValidation::Success || !LastInitializationError.IsEmpty())
+	{
+		return false;
+	}
+	if (!IsValid(RecipeGuard.Get()) || !IsValid(Frozen.Get()))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::InvalidRecipe;
+		LastInitializationError = TEXT("Could not freeze the VoxelLand descriptor recipe.");
+		return false;
+	}
+	Frozen->ClearFlags(RF_Public | RF_Standalone);
+	Frozen->SetFlags(RF_Transient);
+	FMemory::Memcpy(&Frozen->Seed, &Canonical.SeedBits, sizeof(Canonical.SeedBits));
+	Frozen->Overrides = Canonical.Overrides;
+	if (!InitializeResolvedConfig(Frozen.Get(), StartupChunk, &Canonical, true))
+	{
+		if (ConfigurationEpoch == PreviousEpoch || ConfigurationEpoch == PreviousEpoch + 1)
+		{
+			LastDescriptorValidation = EVoxelLandDescriptorValidation::InvalidRecipe;
+		}
+		return false;
+	}
+	return true;
+}
+
+bool AVoxelLandWorld::InitializeResolvedConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk,
+	const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig)
 {
 	check(IsInGameThread());
 	if (!IsValid(Config))
@@ -1401,12 +1610,13 @@ bool AVoxelLandWorld::InitializeFromConfig(UVoxelLandWorldConfig* Config, FIntVe
 			LastInitializationError = TEXT("The startup chunk must be inside the finite direct-density bounds.");
 			return false;
 		}
-		return InitializeDirectDensity(Config, StartupChunk);
+		return InitializeDirectDensity(Config, StartupChunk, Descriptor, bRetainConfig);
 	}
-	return InitializeAuthoredM4(Config, StartupChunk);
+	return InitializeAuthoredM4(Config, StartupChunk, Descriptor, bRetainConfig);
 }
 
-bool AVoxelLandWorld::InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk)
+bool AVoxelLandWorld::InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk,
+	const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig)
 {
 	check(IsInGameThread());
 	UWorld* World = GetWorld();
@@ -1458,9 +1668,17 @@ bool AVoxelLandWorld::InitializeDirectDensity(UVoxelLandWorldConfig* Settings, F
 	const TSharedRef<FVoxelLandWorldSettingsInitInternals::FSettingsInitializationRequest, ESPMode::ThreadSafe>
 		Request = MakeShared<FVoxelLandWorldSettingsInitInternals::FSettingsInitializationRequest, ESPMode::ThreadSafe>(
 			*Settings, MoveTemp(Snapshot), Payload, MoveTemp(Profile),
-			bIsEditorTerrainPreview ? nullptr : &StartupChunk, bCompileProjection);
+			bIsEditorTerrainPreview ? nullptr : &StartupChunk, bCompileProjection, bRetainConfig);
 	const TSharedRef<FVoxelLandInitializationJob, ESPMode::ThreadSafe> Job =
 		MakeShared<FVoxelLandInitializationJob, ESPMode::ThreadSafe>(Request);
+	if (Descriptor)
+	{
+		Job->Descriptor = *Descriptor;
+	}
+	if (bRetainConfig)
+	{
+		Job->RetainedConfig.Reset(Settings);
+	}
 	PendingInitialization = Job;
 #if WITH_EDITOR
 	InitPackageReloadHandle =
@@ -1483,6 +1701,7 @@ bool AVoxelLandWorld::InitializeDirectDensity(UVoxelLandWorldConfig* Settings, F
 				Barrier
 #endif
 			);
+			Job->CaptureEvidence();
 		});
 	return true;
 }
@@ -1582,13 +1801,15 @@ bool AVoxelLandWorld::InitializeFiniteSourceForTests(UVoxelLandWorldSource* Defi
 				Barrier
 #endif
 			);
+			Job->CaptureEvidence();
 		});
 	return true;
 }
 
 #endif
 
-bool AVoxelLandWorld::InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk)
+bool AVoxelLandWorld::InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk,
+	const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig)
 {
 	check(IsInGameThread());
 	UWorld* World = GetWorld();
@@ -1672,11 +1893,19 @@ bool AVoxelLandWorld::InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FInt
 		LastInitializationError = TEXT("M6 world settings changed during capture");
 		return false;
 	}
-	const TSharedRef<FRequest, ESPMode::ThreadSafe> Request = MakeShared<FRequest, ESPMode::ThreadSafe>(
-		*Settings, MoveTemp(Snapshot), StartupChunk, MoveTemp(Lease), MoveTemp(ValidationLease),
-		MoveTemp(Captured), !bIsEditorTerrainPreview);
+	const TSharedRef<FRequest, ESPMode::ThreadSafe> Request =
+		MakeShared<FRequest, ESPMode::ThreadSafe>(*Settings, MoveTemp(Snapshot), StartupChunk, MoveTemp(Lease),
+			MoveTemp(ValidationLease), MoveTemp(Captured), !bIsEditorTerrainPreview);
 	const TSharedRef<FVoxelLandInitializationJob, ESPMode::ThreadSafe> Job =
 		MakeShared<FVoxelLandInitializationJob, ESPMode::ThreadSafe>(Request);
+	if (Descriptor)
+	{
+		Job->Descriptor = *Descriptor;
+	}
+	if (bRetainConfig)
+	{
+		Job->RetainedConfig.Reset(Settings);
+	}
 	PendingInitialization = Job;
 #if WITH_EDITOR
 	InitPackageReloadHandle =
@@ -1699,6 +1928,7 @@ bool AVoxelLandWorld::InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FInt
 				Barrier
 #endif
 			);
+			Job->CaptureEvidence();
 		});
 	return true;
 }
@@ -1770,6 +2000,7 @@ bool AVoxelLandWorld::InitializeM4FromSavedWorld(const FVoxelLandM4SavedWorld& S
 				Barrier
 #endif
 			);
+			Job->CaptureEvidence();
 		});
 	return true;
 }
@@ -1827,7 +2058,22 @@ void AVoxelLandWorld::PollInitialization()
 	}
 	if (!Job->Generator)
 	{
+		if (Job->Descriptor.IsSet())
+		{
+			LastDescriptorValidation = EVoxelLandDescriptorValidation::InvalidRecipe;
+		}
 		LastInitializationError = Job->Error.IsEmpty() ? TEXT("Generator initialization failed") : Job->Error;
+		SetActorTickEnabled(State.IsValid());
+		OnInitializationFinished.Broadcast(false);
+		return;
+	}
+	if (Job->Descriptor.IsSet()
+		&& (Job->Evidence.Version == 0
+			|| (Job->Descriptor->ExpectedEvidence.Version != 0
+				&& !(Job->Descriptor->ExpectedEvidence == Job->Evidence))))
+	{
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::EvidenceMismatch;
+		LastInitializationError = TEXT("Prepared VoxelLand terrain evidence does not match the descriptor.");
 		SetActorTickEnabled(State.IsValid());
 		OnInitializationFinished.Broadcast(false);
 		return;
@@ -1911,6 +2157,14 @@ void AVoxelLandWorld::PollInitialization()
 		}
 		OnInitializationFinished.Broadcast(false);
 		return;
+	}
+	if (Job->Descriptor.IsSet())
+	{
+		Job->Descriptor->ExpectedEvidence = Job->Evidence;
+		State->AppliedDescriptor = MoveTemp(Job->Descriptor);
+		State->GenerationEvidence = Job->Evidence;
+		ActiveDescriptorRecipe = Job->RetainedConfig.Get();
+		LastDescriptorValidation = EVoxelLandDescriptorValidation::Success;
 	}
 	Job->Request->ApplyDemand(*this);
 	if (!bIsEditorTerrainPreview)

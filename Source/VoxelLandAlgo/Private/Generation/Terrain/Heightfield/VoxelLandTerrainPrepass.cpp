@@ -144,28 +144,6 @@ FVoxelLandError Generate(const FVoxelLandM4DomainSettings& Domain, TConstArrayVi
 		}
 	}
 
-	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> Grid;
-	bool bGridCancelled = false;
-	auto CheckGridCancellation = [&IsCancelled, &bGridCancelled]() {
-		bGridCancelled = bGridCancelled || IsCancelled();
-		return bGridCancelled;
-	};
-	const FVoxelLandM4LatticeGeometry Geometry{
-		Domain.OriginXCm, Domain.OriginYCm, Domain.GridSpacingCm, Domain.CellsX, Domain.CellsY};
-	if (!FVoxelLandM4HeightGrid::Create(Geometry, FinalHeights, Grid, CheckGridCancellation, Lease,
-			Observed.IsSet() ? &Observed.GetValue() : nullptr))
-	{
-		return bGridCancelled ? FVoxelLandM4PrepassInternals::M4PrepassError(
-									EVoxelLandErrorCode::Cancelled, TEXT("M4 prepass cancelled"))
-							  : FVoxelLandM4PrepassInternals::M4PrepassError(
-									EVoxelLandErrorCode::InvalidParameter, TEXT("Invalid M4 height grid"));
-	}
-	if (IsCancelled())
-	{
-		return FVoxelLandM4PrepassInternals::M4PrepassError(
-			EVoxelLandErrorCode::Cancelled, TEXT("M4 prepass cancelled"));
-	}
-
 	// Canonical little-endian result identity, distinct from a reusable prepass
 	// dependency key. Include geometry, algorithm version and active settings.
 	TArray<uint8> Bytes;
@@ -208,6 +186,29 @@ FVoxelLandError Generate(const FVoxelLandM4DomainSettings& Domain, TConstArrayVi
 		}
 	}
 	const uint64 Hash = FXxHash64::HashBuffer(Bytes.GetData(), Bytes.Num()).Hash;
+	if (IsCancelled())
+	{
+		return FVoxelLandM4PrepassInternals::M4PrepassError(
+			EVoxelLandErrorCode::Cancelled, TEXT("M4 prepass cancelled"));
+	}
+	Bytes.Empty();
+
+	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> Grid;
+	bool bGridCancelled = false;
+	auto CheckGridCancellation = [&IsCancelled, &bGridCancelled]() {
+		bGridCancelled = bGridCancelled || IsCancelled();
+		return bGridCancelled;
+	};
+	const FVoxelLandM4LatticeGeometry Geometry{
+		Domain.OriginXCm, Domain.OriginYCm, Domain.GridSpacingCm, Domain.CellsX, Domain.CellsY};
+	if (!FVoxelLandM4HeightGrid::Create(Geometry, FinalHeights, Grid, CheckGridCancellation, Lease,
+			Observed.IsSet() ? &Observed.GetValue() : nullptr, Hash))
+	{
+		return bGridCancelled ? FVoxelLandM4PrepassInternals::M4PrepassError(
+									EVoxelLandErrorCode::Cancelled, TEXT("M4 prepass cancelled"))
+							  : FVoxelLandM4PrepassInternals::M4PrepassError(
+									EVoxelLandErrorCode::InvalidParameter, TEXT("Invalid M4 height grid"));
+	}
 	if (IsCancelled())
 	{
 		return FVoxelLandM4PrepassInternals::M4PrepassError(

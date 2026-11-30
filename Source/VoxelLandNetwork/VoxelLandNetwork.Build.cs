@@ -10,17 +10,23 @@ public class VoxelLandNetwork : ModuleRules
             new string[]
             {
                 "Core",
+                "CoreUObject",
+                "Engine",
+                "DeveloperSettings",
+                "GameplayTags",
+                "VoxelLandData"
             }
         );
 
         PrivateDependencyModuleNames.AddRange(
             new string[]
             {
-                "CoreUObject",
-                "Engine",
-                "Slate",
-                "SlateCore"
+                "VoxelLand",
+                "VoxelLandAlgo",
+                "AssetRegistry",
+                "EngineSettings"
             }
         );
+        SetupIrisSupport(Target);
     }
 }

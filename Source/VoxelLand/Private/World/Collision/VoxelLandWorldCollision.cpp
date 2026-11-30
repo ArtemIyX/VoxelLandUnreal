@@ -175,11 +175,43 @@ bool AVoxelLandWorld::CollectCollisionDemandKeys(const FBox& LocalBounds, TArray
 		return false;
 	}
 
+	return CollectLogicalCollisionDemandKeys(FBox(MinLogical, MaxLogical), Out);
+}
+
+bool AVoxelLandWorld::CollectCollisionFootprintKeys(const FBox& LogicalBounds, TArray<FVoxelLandChunkKey>& Out) const
+{
+	TArray<FVoxelLandChunkKey> Keys;
+	if (!CollectLogicalCollisionDemandKeys(LogicalBounds, Keys) || Keys.IsEmpty())
+	{
+		return false;
+	}
+	for (const FVoxelLandChunkKey& Key : Keys)
+	{
+		if (!CanRequestChunk(Key))
+		{
+			return false;
+		}
+	}
+	Out = MoveTemp(Keys);
+	return true;
+}
+
+bool AVoxelLandWorld::CollectLogicalCollisionDemandKeys(
+	const FBox& LogicalBounds, TArray<FVoxelLandChunkKey>& Out) const
+{
+	using namespace VoxelLandWorldCollision;
+	check(IsInGameThread());
+	if (!State || !LogicalBounds.IsValid || LogicalBounds.Min.X > LogicalBounds.Max.X
+		|| LogicalBounds.Min.Y > LogicalBounds.Max.Y || LogicalBounds.Min.Z > LogicalBounds.Max.Z)
+	{
+		return false;
+	}
+
 	const TOptional<FVoxelLandDensityBounds>& FiniteBounds = State->Generator->GetDirectDensityBounds();
 	const FVoxelLandCollisionField Coordinates(State->Generator->GetProfile().VoxelSizeCm, {}, FiniteBounds);
 	FInt64Vector MinCell;
 	FInt64Vector MaxCell;
-	if (!Coordinates.TryGetCell(MinLogical, MinCell) || !Coordinates.TryGetCell(MaxLogical, MaxCell))
+	if (!Coordinates.TryGetCell(LogicalBounds.Min, MinCell) || !Coordinates.TryGetCell(LogicalBounds.Max, MaxCell))
 	{
 		return false;
 	}
@@ -232,6 +264,54 @@ bool AVoxelLandWorld::CollectCollisionDemandKeys(const FBox& LocalBounds, TArray
 				Key.Coordinate = FIntVector(static_cast<int32>(X), static_cast<int32>(Y), static_cast<int32>(Z));
 			}
 		}
+	}
+	Out = MoveTemp(Keys);
+	return true;
+}
+
+bool AVoxelLandWorld::TryGetLogicalChunk(const FVector& LocalPosition, FIntVector& Out) const
+{
+	check(IsInGameThread());
+	const UWorld* World = GetWorld();
+	FVector Logical;
+	return State && World && VoxelLandWorldCoordinates::ToGlobal(LocalPosition, World->OriginLocation, Logical)
+		&& VoxelLandWorldCoordinates::TryGetChunk(
+			Logical, FVoxelLandChunkData::Cells * State->Generator->GetProfile().VoxelSizeCm, Out);
+}
+
+bool AVoxelLandWorld::CollectCollisionBubbleKeys(const FIntVector& LogicalCenter, TArray<FVoxelLandChunkKey>& Out) const
+{
+	check(IsInGameThread());
+	if (!State)
+	{
+		return false;
+	}
+	constexpr int32 Radius = 1;
+	constexpr int32 Width = Radius * 2 + 1;
+	TArray<FVoxelLandChunkKey> Keys;
+	Keys.Reserve(Width * Width * Width);
+	for (int64 Z = int64(LogicalCenter.Z) - Radius; Z <= int64(LogicalCenter.Z) + Radius; ++Z)
+	{
+		for (int64 Y = int64(LogicalCenter.Y) - Radius; Y <= int64(LogicalCenter.Y) + Radius; ++Y)
+		{
+			for (int64 X = int64(LogicalCenter.X) - Radius; X <= int64(LogicalCenter.X) + Radius; ++X)
+			{
+				if (FMath::Min3(X, Y, Z) < MIN_int32 || FMath::Max3(X, Y, Z) > MAX_int32)
+				{
+					continue;
+				}
+				const FVoxelLandChunkKey Key{
+					FIntVector(static_cast<int32>(X), static_cast<int32>(Y), static_cast<int32>(Z)), 0};
+				if (CanRequestChunk(Key))
+				{
+					Keys.Add(Key);
+				}
+			}
+		}
+	}
+	if (Keys.IsEmpty())
+	{
+		return false;
 	}
 	Out = MoveTemp(Keys);
 	return true;
@@ -296,13 +376,46 @@ void AVoxelLandWorld::ReleaseCollisionDemand(const FGuid& ConsumerId)
 
 bool AVoxelLandWorld::CaptureCollisionView(const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out) const
 {
+	return CaptureCollisionViewInternal(ConsumerId, Out, false) == EVoxelLandCollisionFootprintReadiness::Ready;
+}
+
+EVoxelLandCollisionFootprintReadiness AVoxelLandWorld::CaptureCompleteCollisionView(
+	const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out) const
+{
+	return CaptureCollisionViewInternal(ConsumerId, Out, true);
+}
+
+EVoxelLandCollisionFootprintReadiness AVoxelLandWorld::CaptureCollisionViewInternal(
+	const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out, bool bRequireComplete) const
+{
 	check(IsInGameThread());
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_CaptureCollisionView);
 	const UWorld* World = GetWorld();
 	const TSet<FVoxelLandChunkKey>* Keys = State ? State->CollisionLeases.Find(ConsumerId) : nullptr;
-	if (!World || !Keys)
+	if (!World || !Keys || (bRequireComplete && Keys->IsEmpty()))
 	{
-		return false;
+		return EVoxelLandCollisionFootprintReadiness::MissingLease;
+	}
+	if (bRequireComplete)
+	{
+		bool bHasPending = false;
+		for (const FVoxelLandChunkKey& Key : *Keys)
+		{
+			const VoxelLandWorldPrivate::FRecord& Record = State->Records.FindChecked(Key);
+			if (Key.LOD != 0
+				|| (Record.Data
+					&& (Record.Data->Key != Key || Record.Data->Density.Num() != FVoxelLandChunkData::SampleCount))
+				|| (!Record.Data && Record.bFailed
+					&& Record.CollisionRetries >= VoxelLandWorldPrivate::FRecord::MaxCollisionRetries))
+			{
+				return EVoxelLandCollisionFootprintReadiness::Failed;
+			}
+			bHasPending |= !Record.Data.IsValid();
+		}
+		if (bHasPending)
+		{
+			return EVoxelLandCollisionFootprintReadiness::Pending;
+		}
 	}
 	FVoxelLandCollisionField::FChunkMap Chunks;
 	Chunks.Reserve(Keys->Num());
@@ -321,7 +434,7 @@ bool AVoxelLandWorld::CaptureCollisionView(const FGuid& ConsumerId, FVoxelLandCo
 	View.WorldKey = FObjectKey(this);
 	View.ConfigurationEpoch = ConfigurationEpoch;
 	Out = MoveTemp(View);
-	return true;
+	return EVoxelLandCollisionFootprintReadiness::Ready;
 }
 
 bool AVoxelLandWorld::IsCollisionViewCurrent(const FVoxelLandCollisionWorldView& View) const

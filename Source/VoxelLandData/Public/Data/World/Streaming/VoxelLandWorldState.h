@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Data/World/Initialization/VoxelLandWorldDescriptor.h"
 #include "Data/World/Streaming/VoxelLandWorldRecord.h"
 #include "Data/World/Streaming/VoxelLandWorldSharedWork.h"
 #include "UObject/WeakObjectPtrTemplates.h"
@@ -25,6 +26,8 @@ struct FVoxelLandWorldState
 	int32 CollisionDispatchBurst = 0;
 	TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;
 	TArray<uint8> M6Identity;
+	TOptional<FVoxelLandWorldDescriptor> AppliedDescriptor;
+	TOptional<FVoxelLandGenerationEvidence> GenerationEvidence;
 	TSharedPtr<const FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance;
 	TSharedRef<VoxelLandWorldPrivate::FSharedWork, ESPMode::ThreadSafe> Work =
 		MakeShared<VoxelLandWorldPrivate::FSharedWork, ESPMode::ThreadSafe>();
@@ -39,6 +42,8 @@ struct FVoxelLandWorldState
 	TSharedPtr<FVoxelLandTestBarrier, ESPMode::ThreadSafe> NextBarrier;
 #endif
 	FIntVector CameraChunk = FIntVector::ZeroValue;
+	FIntVector LocalRenderCenter = FIntVector::ZeroValue;
+	bool bHasLocalRenderCenter = false;
 	FIntVector RegionDimensions = FIntVector(10, 10, 2);
 	FVector ViewVelocity = FVector::ZeroVector;
 	int32 LastHorizontal = -1, LastVertical = -1, LastLimit = -1;

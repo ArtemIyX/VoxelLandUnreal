@@ -44,7 +44,7 @@ public:
 	static bool Create(const FVoxelLandM4LatticeGeometry& Geometry, TConstArrayView<int32> HeightsQ8,
 		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe>& OutGrid, TFunctionRef<bool()> IsCancelled,
 		TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> Lease = nullptr,
-		const FVoxelLandM4StageStats* StageStats = nullptr);
+		const FVoxelLandM4StageStats* StageStats = nullptr, TOptional<uint64> InPrepassHash = {});
 
 	/** Samples integer world centimeters inside the inclusive grid bounds.
 	 * The four-corner bilinear expression is rounded once, ties away from zero.
@@ -76,6 +76,8 @@ public:
 		OutStats = StageStats.GetValue();
 		return true;
 	}
+	TOptional<uint64> GetPrepassHash() const { return PrepassHash; }
+	int64 GetSampleAllocatedBytes() const { return static_cast<int64>(Heights.GetAllocatedSize()); }
 	// Cache producers may publish only a grid that retains their exact lease.
 	bool RetainsLease(const TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe>& Lease) const
 	{
@@ -94,6 +96,7 @@ private:
 	int32 MinimumHeightQ8 = 0;
 	int32 MaximumHeightQ8 = 0;
 	TOptional<FVoxelLandM4StageStats> StageStats;
+	TOptional<uint64> PrepassHash;
 	// Declared before Heights so its destructor runs after the grid allocation is released.
 	TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> GridLease;
 	TArray<int32> Heights;

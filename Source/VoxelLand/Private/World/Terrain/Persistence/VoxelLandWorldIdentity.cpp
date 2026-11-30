@@ -166,6 +166,14 @@ bool FVoxelLandM4WorldIdentityInternals::CaptureAuthoredHeight(
 	{
 		return false;
 	}
+	VoxelLandM4WorldIdentity::CapturePreparedAuthoredHeight(S, Source->GetProgram(), Out);
+	return true;
+}
+
+void VoxelLandM4WorldIdentity::CapturePreparedAuthoredHeight(const FVoxelLandM4WorldSnapshot& S,
+	const FVoxelLandProgram& Program, FVoxelLandM4IdentityRecord& Out, bool bActiveStagesOnly)
+{
+	using FWriter = FVoxelLandM4WorldIdentityInternals;
 	FCanonicalWriter W;
 	W.U32(0x35574c56); // VLW5, little-endian.
 	W.U32(VoxelLandM4WorldIdentity::AuthoredHeightVersion);
@@ -173,14 +181,14 @@ bool FVoxelLandM4WorldIdentityInternals::CaptureAuthoredHeight(
 	W.U32(1); // fixed-lattice numeric and shaping contract
 	W.U8(uint8(S.Domain.Mode));
 	W.U32(uint32(S.VoxelSizeCm));
-	M4WorldIdentityU64(W, uint64(S.Seed));
-	M4WorldIdentityGuid(W, S.AuthoredHeightOutputId);
-	M4WorldIdentityU64(W, Source->GetProgram().GetFingerprint());
+	FWriter::M4WorldIdentityU64(W, uint64(S.Seed));
+	FWriter::M4WorldIdentityGuid(W, S.AuthoredHeightOutputId);
+	FWriter::M4WorldIdentityU64(W, Program.GetFingerprint());
 	W.U32(uint32(S.HeightScaleCm));
 	W.U32(uint32(S.BaseHeightQ8));
 	if (S.Domain.Mode == EVoxelLandM4DomainMode::Finite)
 	{
-		const TArray<uint8> Prepass = VoxelLandAuthoredHeightProgram::BuildPrepassKey(S, Source->GetProgram());
+		const TArray<uint8> Prepass = VoxelLandAuthoredHeightProgram::BuildPrepassKey(S, Program, bActiveStagesOnly);
 		W.U32(uint32(Prepass.Num()));
 		W.Bytes.Append(Prepass);
 	}
@@ -188,13 +196,12 @@ bool FVoxelLandM4WorldIdentityInternals::CaptureAuthoredHeight(
 	{
 		W.U32(0);
 	}
-	WriteShaping(W, S);
+	FWriter::WriteShaping(W, S);
 	FVoxelLandM4IdentityRecord Result;
 	Result.FormatVersion = VoxelLandM4WorldIdentity::AuthoredHeightVersion;
 	Result.CanonicalBytes = MoveTemp(W.Bytes);
-	Result.FingerprintBits = M4WorldIdentityHash(Result.CanonicalBytes);
+	Result.FingerprintBits = FWriter::M4WorldIdentityHash(Result.CanonicalBytes);
 	Out = MoveTemp(Result);
-	return true;
 }
 
 bool VoxelLandM4WorldIdentity::CaptureVersion(

@@ -40,7 +40,11 @@ TRACE_DECLARE_INT_COUNTER(VoxelTriangles, TEXT("VoxelLand/Triangles"));
 TRACE_DECLARE_INT_COUNTER(VoxelStale, TEXT("VoxelLand/Stale"));
 TRACE_DECLARE_INT_COUNTER(VoxelCancelled, TEXT("VoxelLand/Cancelled"));
 TRACE_DECLARE_MEMORY_COUNTER(VoxelFieldBytes, TEXT("VoxelLand/FieldBytes"));
+TRACE_DECLARE_MEMORY_COUNTER(
+	VoxelInFlightDensityPayloadUpperBound, TEXT("VoxelLand/InFlightDensityPayloadUpperBoundBytes"));
 TRACE_DECLARE_MEMORY_COUNTER(VoxelMeshBytes, TEXT("VoxelLand/MeshBytes"));
+TRACE_DECLARE_INT_COUNTER(VoxelCollisionLeases, TEXT("VoxelLand/CollisionLeases"));
+TRACE_DECLARE_INT_COUNTER(VoxelUniqueLeasedChunks, TEXT("VoxelLand/UniqueLeasedChunks"));
 
 namespace VoxelLandWorldPrivate
 {
@@ -581,6 +585,7 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 	M7PublishedLeafCount = 0;
 	M7FallbackRefinements = 0;
 	++ConfigurationEpoch;
+	ActiveDescriptorRecipe = nullptr;
 	MaterialWorldConfig = nullptr;
 	ActiveMaterialLayout.Invalidate();
 	ActiveMaterialSourceIdentity.Reset();
@@ -916,6 +921,12 @@ void AVoxelLandWorld::UpdateDemand()
 	{
 		return;
 	}
+	const UWorld* World = GetWorld();
+	State->bHasLocalRenderCenter = false;
+	if (!World)
+	{
+		return;
+	}
 	FVector Location;
 #if WITH_DEV_AUTOMATION_TESTS
 	if (State->TestView.IsSet())
@@ -925,35 +936,43 @@ void AVoxelLandWorld::UpdateDemand()
 	else
 #endif
 	{
-		APlayerController* Controller = GetWorld()->GetFirstPlayerController();
-		if (!Controller || !Controller->PlayerCameraManager)
+		const APlayerController* LocalController = nullptr;
+		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+		{
+			const APlayerController* Candidate = It->Get();
+			if (IsValid(Candidate) && !Candidate->IsActorBeingDestroyed() && Candidate->GetWorld() == World
+				&& Candidate->IsLocalController() && IsValid(Candidate->PlayerCameraManager))
+			{
+				LocalController = Candidate;
+				break;
+			}
+		}
+		if (!LocalController)
 		{
 			return;
 		}
-		Location = Controller->PlayerCameraManager->GetCameraLocation();
-		State->ViewVelocity = Controller->GetPawn() ? Controller->GetPawn()->GetVelocity() : FVector::ZeroVector;
+		Location = LocalController->PlayerCameraManager->GetCameraLocation();
+		const APawn* Pawn = LocalController->GetPawn();
+		State->ViewVelocity = Pawn ? Pawn->GetVelocity() : FVector::ZeroVector;
 	}
 	FVector GlobalLocation;
-	if (!GetWorld() || !VoxelLandWorldCoordinates::ToGlobal(Location, GetWorld()->OriginLocation, GlobalLocation))
+	if (!VoxelLandWorldCoordinates::ToGlobal(Location, World->OriginLocation, GlobalLocation))
 	{
 		return;
 	}
+	const double ChunkSizeCm = FVoxelLandChunkData::Cells * double(State->Generator->GetProfile().VoxelSizeCm);
+	State->bHasLocalRenderCenter =
+		VoxelLandWorldCoordinates::TryGetChunk(GlobalLocation, ChunkSizeCm, State->LocalRenderCenter);
 	if (State->M7Visual)
 	{
 		UpdateM7Demand(GlobalLocation);
 		return;
 	}
-	const double Width = double(State->Generator->GetProfile().VoxelSizeCm) * 32.0;
-	const FVector Position = GlobalLocation / Width;
-	constexpr double CoordinateLimit = double(MAX_int32) - 32.0;
-	if (!FMath::IsFinite(Position.X) || !FMath::IsFinite(Position.Y) || !FMath::IsFinite(Position.Z)
-		|| FMath::Abs(Position.X) > CoordinateLimit || FMath::Abs(Position.Y) > CoordinateLimit
-		|| FMath::Abs(Position.Z) > CoordinateLimit)
+	if (!State->bHasLocalRenderCenter)
 	{
 		return;
 	}
-	const FIntVector NewChunk(
-		FMath::FloorToInt(Position.X), FMath::FloorToInt(Position.Y), FMath::FloorToInt(Position.Z));
+	const FIntVector NewChunk = State->LocalRenderCenter;
 	const int32 H = FMath::Clamp(HorizontalRadius, 1, 8) + 1, V = FMath::Clamp(VerticalRadius, 1, 4) + 1;
 	const int32 Limit = FMath::Clamp(MaxResidentChunks, 1, FVoxelLandWorldState::MaxRecords);
 	const FVector Direction = State->ViewVelocity.GetSafeNormal();
@@ -1334,9 +1353,8 @@ void AVoxelLandWorld::Dispatch()
 			State->CollisionDispatchBurst = 0;
 			break;
 		}
-		State->CollisionDispatchBurst = Best->CollisionOwners != 0
-			? FMath::Min(State->CollisionDispatchBurst + 1, MaxCollisionDispatchBurst)
-			: 0;
+		State->CollisionDispatchBurst =
+			Best->CollisionOwners != 0 ? FMath::Min(State->CollisionDispatchBurst + 1, MaxCollisionDispatchBurst) : 0;
 		FJob Job;
 		Job.Key = BestKey;
 		Job.Generator = State->Generator;
@@ -1410,12 +1428,14 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 	}
 	TArray<FVoxelLandChunkKey> Retire;
 	int32 Queued = 0, Ready = 0, Visible = 0, Vertices = 0, Triangles = 0;
+	int32 UniqueLeasedChunks = 0;
 	int64 FieldBytes = 0, MeshBytes = 0;
 	const int32 H = FMath::Clamp(HorizontalRadius, 1, 8) + 2, V = FMath::Clamp(VerticalRadius, 1, 4) + 2;
 	for (const auto& Pair : State->Records)
 	{
 		const FRecord& R = Pair.Value;
 		Queued += R.bQueued ? 1 : 0;
+		UniqueLeasedChunks += R.CollisionOwners != 0;
 		Ready += R.Data ? 1 : 0;
 		if (R.Data)
 		{
@@ -1469,7 +1489,11 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 	TRACE_COUNTER_SET(VoxelStale, State->Stale);
 	TRACE_COUNTER_SET(VoxelCancelled, State->Cancelled);
 	TRACE_COUNTER_SET(VoxelFieldBytes, FieldBytes);
+	TRACE_COUNTER_SET(
+		VoxelInFlightDensityPayloadUpperBound, int64(State->Active) * FVoxelLandChunkData::DensityPayloadBytes);
 	TRACE_COUNTER_SET(VoxelMeshBytes, MeshBytes);
+	TRACE_COUNTER_SET(VoxelCollisionLeases, State->CollisionLeases.Num());
+	TRACE_COUNTER_SET(VoxelUniqueLeasedChunks, UniqueLeasedChunks);
 }
 
 class FVoxelLandDemoJob

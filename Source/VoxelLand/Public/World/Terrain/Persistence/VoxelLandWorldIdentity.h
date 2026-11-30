@@ -5,6 +5,7 @@
 struct FVoxelLandM4IdentityRecord;
 struct FVoxelLandM4WorldSnapshot;
 class FVoxelLandGenerator;
+class FVoxelLandProgram;
 class FVoxelLandM4GridLease;
 
 namespace VoxelLandM4WorldIdentity
@@ -21,6 +22,9 @@ VOXELLAND_API bool Capture(const FVoxelLandM4WorldSnapshot& Snapshot, FVoxelLand
 inline constexpr int32 AuthoredHeightVersion = 2;
 VOXELLAND_API bool CaptureVersion(
 	const FVoxelLandM4WorldSnapshot& Snapshot, int32 Version, FVoxelLandM4IdentityRecord& Out, FString& Error);
+// Worker-side evidence from the already validated program, without recompilation.
+VOXELLAND_API void CapturePreparedAuthoredHeight(const FVoxelLandM4WorldSnapshot& Snapshot,
+	const FVoxelLandProgram& Program, FVoxelLandM4IdentityRecord& Out, bool bActiveStagesOnly = false);
 // Recompute from fresh inputs and compare all bytes (never just the hash).
 VOXELLAND_API bool Matches(
 	const FVoxelLandM4IdentityRecord& Record, const FVoxelLandM4WorldSnapshot& Snapshot, FString& Error);

@@ -3,10 +3,12 @@
 #include "GameFramework/Actor.h"
 #include "Async/Future.h"
 #include "Data/Field/Chunks/VoxelLandChunkData.h"
+#include "Data/World/Initialization/VoxelLandWorldDescriptor.h"
 #include "Data/Collision/Chaos/VoxelLandChaosCollisionSettings.h"
 #include "Data/Collision/Chaos/VoxelLandChaosCollisionOverride.h"
 #include "World/Collision/Chaos/VoxelLandChaosReadiness.h"
 #include "World/Collision/Chaos/VoxelLandChaosCookHookForTests.h"
+#include "World/Collision/VoxelLandCollisionFootprintReadiness.h"
 #include "VoxelLandWorld.generated.h"
 
 class FVoxelLandGenerator;
@@ -27,6 +29,7 @@ enum class EPackageReloadPhase : uint8;
 struct FVoxelLandM4SavedWorld;
 struct FVoxelLandWorldState;
 struct FVoxelLandCollisionWorldView;
+struct FVoxelLandFieldStreamingStats;
 struct FVoxelLandTestBarrier;
 struct FVoxelLandReloadTestBarrier;
 namespace VoxelLandWorldPrivate
@@ -95,6 +98,12 @@ public:
 	// Copies settings on the game thread and initializes asynchronously. No work starts in BeginPlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
 	bool InitializeFromConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk);
+	// The caller resolves RecipeId locally. Expected evidence, when present, must match before replacement.
+	[[nodiscard]] bool InitializeFromDescriptor(
+		UVoxelLandWorldConfig* ResolvedRecipe, const FVoxelLandWorldDescriptor& Descriptor, FIntVector StartupChunk);
+	TOptional<FVoxelLandWorldDescriptor> GetAppliedWorldDescriptor() const;
+	TOptional<FVoxelLandGenerationEvidence> GetGenerationEvidence() const;
+	EVoxelLandDescriptorValidation GetLastDescriptorValidation() const { return LastDescriptorValidation; }
 #if WITH_EDITOR
 	[[nodiscard]] bool InitializeFiniteEditorPreview(UVoxelLandWorldConfig* Config);
 	[[nodiscard]] bool RequestEditorPreviewBounds(const FBox& Bounds, FBox& OutClippedBounds, FString& OutError);
@@ -144,7 +153,16 @@ public:
 	void ReleaseCollisionDemand(const FGuid& ConsumerId);
 	// Pending keys are absent from the immutable view and resolve to Missing when sampled.
 	[[nodiscard]] bool CaptureCollisionView(const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out) const;
+	// Logical bounds enclose the whole query, including capsule dimensions and skin.
+	[[nodiscard]] bool CollectCollisionFootprintKeys(const FBox& LogicalBounds, TArray<FVoxelLandChunkKey>& Out) const;
+	[[nodiscard]] EVoxelLandCollisionFootprintReadiness CaptureCompleteCollisionView(
+		const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out) const;
 	[[nodiscard]] bool IsCollisionViewCurrent(const FVoxelLandCollisionWorldView& View) const;
+	[[nodiscard]] bool TryGetLogicalChunk(const FVector& LocalPosition, FIntVector& Out) const;
+	// Collects an in-domain 3×3×3 LOD 0 player bubble around the logical chunk.
+	[[nodiscard]] bool CollectCollisionBubbleKeys(
+		const FIntVector& LogicalCenter, TArray<FVoxelLandChunkKey>& Out) const;
+	[[nodiscard]] bool GetFieldStreamingStats(FVoxelLandFieldStreamingStats& Out) const;
 	// Shared completed-field consumers use the same logical grid and admission rules.
 	[[nodiscard]] bool GetTerrainPlacementGrid(double& OutChunkSizeCm, uint64& OutEpoch) const;
 	[[nodiscard]] bool CollectTerrainPlacementKeys(const FBox& LocalBounds, TArray<FVoxelLandChunkKey>& Out) const;
@@ -271,8 +289,12 @@ public:
 	TObjectPtr<UMaterialInterface> TerrainMaterial;
 
 private:
-	bool InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
-	bool InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
+	bool InitializeResolvedConfig(UVoxelLandWorldConfig* Config, FIntVector StartupChunk,
+		const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig);
+	bool InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk,
+		const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig);
+	bool InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk,
+		const FVoxelLandWorldDescriptor* Descriptor, bool bRetainConfig);
 	bool TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
 		const FVoxelLandChunkKey* Startup = nullptr, TArray<uint8> M6Identity = {},
 		TSharedPtr<const struct FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance = nullptr);
@@ -281,6 +303,7 @@ private:
 	bool StartTerrainWorkers(FVoxelLandWorldState& Candidate);
 	static void StopCandidateWorkers(FVoxelLandWorldState& Candidate);
 	void UpdateDemand();
+	static int64 GetFinitePrepassReservedBytes();
 	void UpdateM7Demand(const FVector& LogicalView);
 	void DispatchM7Revision();
 	void AcceptM7Completion(const VoxelLandWorldPrivate::FCompletion& Done);
@@ -289,6 +312,9 @@ private:
 	void RetireChunk(const FVoxelLandChunkKey& Key);
 	bool CanRequestChunk(const FVoxelLandChunkKey& Key, bool bLogRejection = false) const;
 	bool CollectCollisionDemandKeys(const FBox& LocalBounds, TArray<FVoxelLandChunkKey>& Out) const;
+	bool CollectLogicalCollisionDemandKeys(const FBox& LogicalBounds, TArray<FVoxelLandChunkKey>& Out) const;
+	EVoxelLandCollisionFootprintReadiness CaptureCollisionViewInternal(
+		const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out, bool bRequireComplete) const;
 	int32 ResolveChaosRenderLod(const FVoxelLandChunkKey& Key) const;
 	void AdvanceChaosCollision();
 	void StopChaosCollision(bool bDestroyBodies);
@@ -313,6 +339,10 @@ private:
 	void PollInitialization();
 	void StopDemo();
 	void PollDemo();
+	UPROPERTY(Transient)
+	TObjectPtr<UVoxelLandWorldConfig> ActiveDescriptorRecipe;
+
+	EVoxelLandDescriptorValidation LastDescriptorValidation = EVoxelLandDescriptorValidation::Success;
 	TSharedPtr<FVoxelLandInitializationJob, ESPMode::ThreadSafe> PendingInitialization;
 	TFuture<void> InitializationTask;
 	TSharedPtr<FVoxelLandDemoJob, ESPMode::ThreadSafe> PendingDemo;

@@ -36,7 +36,8 @@ bool FVoxelLandM4HeightGrid::Create(int64 InOriginX, int64 InOriginY, int32 InCe
 
 bool FVoxelLandM4HeightGrid::Create(const FVoxelLandM4LatticeGeometry& Geometry, TConstArrayView<int32> HeightsQ8,
 	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe>& OutGrid, TFunctionRef<bool()> IsCancelled,
-	TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> Lease, const FVoxelLandM4StageStats* ObservedStats)
+	TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> Lease, const FVoxelLandM4StageStats* ObservedStats,
+	TOptional<uint64> InPrepassHash)
 {
 	const int64 InOriginX = Geometry.OriginX;
 	const int64 InOriginY = Geometry.OriginY;
@@ -125,6 +126,7 @@ bool FVoxelLandM4HeightGrid::Create(const FVoxelLandM4LatticeGeometry& Geometry,
 		return false;
 	}
 	Grid->GridLease = MoveTemp(Lease);
+	Grid->PrepassHash = InPrepassHash;
 	OutGrid = MoveTemp(Grid);
 	return true;
 }

@@ -4,6 +4,9 @@
 #include "Data/PCGBasePointData.h"
 #include "Metadata/PCGMetadata.h"
 #include "PCGContext.h"
+#if !WITH_EDITOR
+#include "PCGModule.h"
+#endif
 
 const FName FVoxelLandPCGNodes::TerrainPinName(TEXT("Terrain"));
 
@@ -51,7 +54,11 @@ void FVoxelLandPCGNodes::PublishPoints(FPCGContext& Context, UPCGBasePointData& 
 
 bool FVoxelLandPCGNodes::Fail(FPCGContext& Context, const FText& Reason)
 {
+#if WITH_EDITOR
 	Context.LogVisual(ELogVerbosity::Error, Reason);
+#else
+	UE_LOG(LogPCG, Error, TEXT("%s"), *Reason.ToString());
+#endif
 	Context.OutputData.TaggedData.Reset();
 	Context.OutputData.bCancelExecution = true;
 	return true;

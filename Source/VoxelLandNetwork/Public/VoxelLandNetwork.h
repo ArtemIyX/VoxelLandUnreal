@@ -3,6 +3,8 @@
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 
+DECLARE_LOG_CATEGORY_EXTERN(LogVoxelLandNetwork, Log, All);
+
 class FVoxelLandNetworkModule : public IModuleInterface
 {
 public:

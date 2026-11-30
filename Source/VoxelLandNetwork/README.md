@@ -1,17 +1,46 @@
 # VoxelLandNetwork
 
-`VoxelLandNetwork` is the runtime module for multiplayer terrain startup and admission. **Current status:** the module contains its loading hooks. The M15 behavior below is planned. You can configure and verify Iris in a host project today, but enabling it alone does not enable VoxelLand terrain replication.
+`VoxelLandNetwork` is the runtime module for multiplayer terrain startup and admission. Configured maps activate a world subsystem that verifies Iris and prepares authoritative terrain from a cooked project recipe. The module handles descriptor and ticket replication, terrain spawn admission, live LOD 0 demand, and map travel. Standalone uses the same preparation and spawn checks locally.
 
-## Planned multiplayer flow
+## Configure a gameplay map
+
+In the host project's `Config/DefaultGame.ini`, register the cooked World Config with a stable, lowercase, namespaced recipe ID and bind the gameplay map to that ID. Replace the example paths with assets in your project.
+
+```ini
+[/Script/VoxelLandNetwork.VoxelLandNetworkSettings]
++Recipes=(RecipeId="example.terrain",Config="/Game/Terrain/WC_Main.WC_Main")
++MapBindings=(Map="/Game/Maps/Main.Main",RecipeId="example.terrain",StartupChunk=(X=0,Y=0,Z=0),bEnableHeightClipmap=False)
+```
+
+Include the map and recipe in your cook. Each configured game world creates its terrain automatically. Leave the transition map unbound. A bound map should contain no other VoxelLand world actor.
+
+## Multiplayer flow
 
 1. The server resolves the selected recipe and prepares the authoritative terrain. A separate VoxelLand session actor replicates the seed, recipe ID, world generation identity, and expected fingerprints. The recipe resolves against cooked project content. The fingerprint covers terrain-affecting dependencies. Mod loading and pack manifests belong to a future milestone.
 2. A joining client receives the session actor and an owner-only spawn ticket. The client resolves matching local content and regenerates the terrain for its spawn area. Terrain fields, meshes, and cosmetic PCG instances are generated locally.
-3. The client sends readiness through a VoxelLand endpoint actor that the server automatically creates and assigns to the owning PlayerController. The server checks the current world and ticket, verifies generation evidence, and independently prepares the required LOD 0 fields and halo before allowing possession.
+3. The client waits for its complete LOD 0 footprint and sends readiness through an owner-only endpoint that VoxelLand creates. Authority checks the current connection, world, and ticket. It independently verifies floor support and capsule clearance from the completed field before granting a spawn permit.
 4. Late joiners receive the current descriptor. Map travel retires the old session actor, player endpoints, and pending work. The destination gameplay world publishes a fresh descriptor and issues fresh tickets, including when a PlayerController survives seamless travel.
 
 The host chooses its own `GameStateClass`, recipe, and spawn rules. VoxelLand sets up networking automatically for active VoxelLand gameplay sessions. Host projects add no GameState or PlayerController subclass, component, or networking actor. The existing spawn flow calls the admission API before possession. Failures expose a stable numeric enum, a gameplay tag, a developer message, and an optional diagnostic fingerprint. The host decides how to recover. Listen hosts use their authoritative terrain locally. Dedicated servers prepare data without voxel rendering or cosmetic PCG work. Single-player uses the same preparation and spawn-readiness path without Iris or a gameplay NetDriver.
 
-> VoxelLand multiplayer replication requires Iris on the active gameplay NetDriver. The planned runtime check will log a warning and block VoxelLand multiplayer admission if the driver uses another backend. The host can surface that failure to players.
+> VoxelLand multiplayer replication requires Iris on the active gameplay NetDriver. The runtime check logs a warning and keeps VoxelLand multiplayer admission closed if the driver uses another backend. The host can surface that failure to players.
+
+## Integrate the host spawn path
+
+Use `UVoxelLandSessionSubsystem` from your existing GameMode or spawn service on authority. The example GameMode demonstrates the integration.
+
+1. Check `RequiresAdmission()` for the map. For a managed player, call `RequestSpawn` with a vertical `FVoxelLandSpawnProbe` in logical world centimeters. Convert from current local coordinates by adding the world origin. Size the probe for the pawn's collision shape.
+2. While `HasPendingSpawn` is true, call `TryBeginSpawn` to claim the approved local transform. A successful claim reserves a live lease. Startup coverage stays leased until possession succeeds. The host must use the approved transform and collision dimensions.
+3. Just before possession, call `CanFinishSpawn` to reject stale permits. Call `FinishSpawn` with the actual possessed pawn, or `nullptr` when spawning fails. A failed attempt can retry within its original deadline. Call `CancelSpawn` when the player leaves.
+4. Inspect `GetSpawnStatus` for a code, gameplay tag, diagnostic text, and optional fingerprint. `CanEnterWorld` reports admission after verified possession.
+
+Authority keeps one bounded LOD 0 lease per active player and retargets it when the pawn crosses a logical chunk boundary. `GetStreamingStats` reports the lease union, resident density, in-flight payload upper bound, prepass storage, and counters. Listen render demand follows its local camera.
+
+## Integrate map travel
+
+Get `UVoxelLandTravelSubsystem` from the GameInstance. Call `RequestTravel` with a configured long package name and `EVoxelLandTravelMode::Local`, `SeamlessServer`, or `NonSeamlessServer`. Keep the transition map unbound. Honor `IsSpawnBlocked` while the source closes and the transition world is active.
+
+Subscribe to `OnTravelStatusChanged` to suspend source gameplay on commitment. If the engine refuses the already-committed transfer and the module emits `TravelSourceRecovering`, request fresh admission for surviving source controllers. If committed travel fails, choose a safe recovery path. `ResetFailedTravel` supports explicit recovery on an eligible world. For clients, it requires a fresh world and negotiated Iris connection.
 
 ## Enable Iris in an Unreal Engine 5.7 project
 
@@ -62,4 +91,4 @@ Restart the editor or launch fresh packaged processes after changing project set
 - **Listen server:** connect a remote client and confirm Iris on the host and remote client.
 - **Dedicated server:** launch the server target with a separate client and confirm Iris in both processes. Repeat the check in the destination gameplay world after travel.
 - **Startup overrides:** `-UseIrisReplication=1` requests Iris for eligible drivers. Check client and server launch arguments for `-UseIrisReplication=0`, which disables it.
-- **Once M15 is implemented:** verify late join, spawn gating, and travel. Use `-UseIrisReplication=0` in a separate negative test to check that VoxelLand reports the unsupported backend and blocks terrain admission. Verify single-player startup without a NetDriver.
+- **VoxelLand checks:** verify late join, spawn gating, and travel. Use `-UseIrisReplication=0` in a separate negative test to check that VoxelLand reports the unsupported backend and blocks terrain admission. Verify single-player startup without a NetDriver.

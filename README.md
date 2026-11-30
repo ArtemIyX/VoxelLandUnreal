@@ -34,6 +34,9 @@ VoxelLand generates terrain at runtime from graphs you author in Unreal Editor. 
 
 In the Unreal Content Browser, show plugin content and open **VoxelLand → Examples**. Start with **WC_RollingHills** and **TG_RollingHills** to see how a world config and terrain graph fit together. Duplicate the assets before experimenting if you want to keep the originals as a reference.
 
+<img width="1280" height="720" alt="graph_example" src="https://github.com/user-attachments/assets/f1ecd724-9e63-4155-9496-a2ef822a3862" />
+
+
 | Example | What to look at |
 | --- | --- |
 | **Rolling Hills** and **Mountain Biome** | Compare two Height Terrain recipes. Open their world configs alongside their terrain graphs to see where the seed, terrain output, and scale are set. |
@@ -53,6 +56,9 @@ In the Unreal Content Browser, show plugin content and open **VoxelLand → Exam
 6. **Play the world.** For a simple example, give a **VoxelLand PCG World** actor the World Config and press Play. If your game owns the startup flow, call **Initialize from Config** on its VoxelLand World actor from Blueprint or C++. The editor preview actor is only used in the editor.
 
 ## Feature checklist
+
+<img width="1280" height="720" alt="ViewPreview" src="https://github.com/user-attachments/assets/b651cbeb-f0f5-461e-ae50-928d9e89b38c" />
+
 
 Checked items are implemented for supported configurations. Several have opt-in settings or require integration by the host game.
 

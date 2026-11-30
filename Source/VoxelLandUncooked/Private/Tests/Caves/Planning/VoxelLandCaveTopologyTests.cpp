@@ -107,7 +107,7 @@ FVoxelLandM5CavePlan M5TopologyFixture()
 	Plan.Entrances.Add(Entrance);
 	FVoxelLandM5Portal Portal;
 	Portal.bHasId = true;
-	// Independently calculated reference vector in M5_Numeric_Contract_Proposal.md.
+	// Use an independently calculated ID to verify the portal hash.
 	Portal.Id = 0x6381b9955e50ad8dULL;
 	Portal.Key.WorldSeed = M5TopologySeed;
 	Portal.Key.StageId = M5TopologyStage;

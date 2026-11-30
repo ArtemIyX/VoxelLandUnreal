@@ -1,12 +1,17 @@
 #include "World/VoxelLandWorld.h"
 
 #include "VoxelLandClipmapRenderWork.h"
+#include "Data/Meshing/VoxelLandMeshData.h"
 #include "Data/World/Streaming/VoxelLandPublication.h"
 #include "Data/World/Streaming/VoxelLandWorldState.h"
 #include "Engine/World.h"
+#include "Generation/Clipmap/Planning/VoxelLandHeightClipmap.h"
 #include "HAL/Event.h"
 #include "Misc/ScopeLock.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#if !UE_SERVER
+#include "Rendering/Components/VoxelLandChunkComponent.h"
+#endif
 
 using namespace VoxelLandWorldPrivate;
 
@@ -17,6 +22,48 @@ FVector QuantizeView(const FVector& View, double BaseSpacing)
 	const double Step = 8.0 * BaseSpacing;
 	return {FMath::RoundToDouble(View.X / Step) * Step, FMath::RoundToDouble(View.Y / Step) * Step,
 		FMath::RoundToDouble(View.Z / Step) * Step};
+}
+
+TOptional<FVector2D> SampleHeightDetailView(
+	const FVector& LogicalView, const FVector& Quantized, FM7VisualState& Visual)
+{
+	const FVector2D Current(LogicalView.X, LogicalView.Y);
+	const double Now = FPlatformTime::Seconds();
+	const double DeltaSeconds = Now - Visual.LastHeightCameraTime;
+	const FVector2D Motion = Current - Visual.LastHeightCamera.Get(Current);
+	constexpr double MaxContinuousStepCm = 12000.0;
+	if (DeltaSeconds > 0.0 && DeltaSeconds < 0.5 && Motion.SizeSquared() < FMath::Square(MaxContinuousStepCm))
+	{
+		constexpr double VelocityResponseSeconds = 0.15;
+		const double Blend = FMath::Min(DeltaSeconds / VelocityResponseSeconds, 1.0);
+		Visual.HeightCameraVelocity = FMath::Lerp(Visual.HeightCameraVelocity, Motion / DeltaSeconds, Blend);
+	}
+	else
+	{
+		Visual.HeightCameraVelocity = FVector2D::ZeroVector;
+	}
+	Visual.LastHeightCamera = Current;
+	Visual.LastHeightCameraTime = Now;
+
+	constexpr double PredictAboveCmPerSecond = 3000.0;
+	if (Visual.HeightCameraVelocity.SizeSquared() < FMath::Square(PredictAboveCmPerSecond))
+	{
+		return {};
+	}
+
+	// Keep terrain ahead of a fast camera detailed during the worker and upload latency.
+	constexpr double LeadSeconds = 1.8;
+	const double Step = 8.0 * Visual.Settings.BaseVoxelSizeCm;
+	const double LeadCap = FVoxelLandHeightClipmap::MaxDetailLookAheadCm(Visual.Settings.HorizontalRadiusCm);
+	const FVector2D Offset = Visual.HeightCameraVelocity * LeadSeconds;
+	const FVector2D Center(Quantized.X, Quantized.Y);
+	const FVector2D Snapped(FMath::GridSnap(Offset.X, Step), FMath::GridSnap(Offset.Y, Step));
+	const double Distance = Snapped.Size();
+	if (Distance <= 0.0)
+	{
+		return {};
+	}
+	return Center + Snapped * FMath::Min(1.0, LeadCap / Distance);
 }
 
 bool OutsideReplacementWindow(
@@ -41,8 +88,72 @@ bool AllRegionsValid(const FM7Regions& Regions)
 	return true;
 }
 
+FVoxelLandChunkKey DrawRegionKey(const FM7Draw& Draw, const FIntVector& RegionDimensions)
+{
+	return {VoxelLandCoordinates::RegionOf(Draw.Key.Coordinate, RegionDimensions), Draw.Key.LOD};
+}
+
+bool SameHeightDraw(const FM7Draw& Draw, const FM7RenderRevision& Other)
+{
+	const int32* Index = Other.HeightDrawIndices.Find(Draw.Key);
+	return Index && Other.Draws[*Index].Terrain == Draw.Terrain;
+}
+
+void FindReusableHeightRegions(FM7VisualState& Visual, const FIntVector& RegionDimensions)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_FindReusableHeightClipmapRegions);
+	Visual.ReusableStagedRegions.Reset();
+	if (!Visual.Staged->bHeightSurface || !Visual.Published || !Visual.Published->bHeightSurface)
+	{
+		return;
+	}
+	for (const TPair<FVoxelLandChunkKey, TWeakObjectPtr<AVoxelLandRegion>>& Pair : Visual.Regions)
+	{
+		if (Pair.Value.IsValid())
+		{
+			Visual.ReusableStagedRegions.Add(Pair.Key);
+		}
+	}
+	for (const FM7Draw& Draw : Visual.Published->Draws)
+	{
+		if (!SameHeightDraw(Draw, *Visual.Staged))
+		{
+			Visual.ReusableStagedRegions.Remove(DrawRegionKey(Draw, RegionDimensions));
+		}
+	}
+	for (const FM7Draw& Draw : Visual.Staged->Draws)
+	{
+		if (!SameHeightDraw(Draw, *Visual.Published))
+		{
+			Visual.ReusableStagedRegions.Remove(DrawRegionKey(Draw, RegionDimensions));
+		}
+	}
+}
+
+int64 EstimateStagedBytes(const FM7MeshPtr& Mesh)
+{
+	return Mesh ? int64(Mesh->Vertices.GetAllocatedSize()) + Mesh->Indices.GetAllocatedSize()
+			+ Mesh->MaterialBlend.GetAllocatedSize() + Mesh->AmbientVisibility.GetAllocatedSize()
+		: 0;
+}
+
 bool SameSourceFrontier(const FM7RenderRevision& A, const FM7RenderRevision& B)
 {
+	if (A.bHeightSurface || B.bHeightSurface)
+	{
+		if (A.bHeightSurface != B.bHeightSurface || A.Draws.Num() != B.Draws.Num())
+		{
+			return false;
+		}
+		for (const FM7Draw& Draw : A.Draws)
+		{
+			if (!SameHeightDraw(Draw, B))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
 	if (A.Sources.Num() != B.Sources.Num())
 	{
 		return false;
@@ -63,10 +174,18 @@ bool SameSourceFrontier(const FM7RenderRevision& A, const FM7RenderRevision& B)
 void AVoxelLandWorld::UpdateM7Demand(const FVector& LogicalView)
 {
 	FM7VisualState& Visual = *State->M7Visual;
-	const FVector Quantized = QuantizeView(LogicalView, Visual.Settings.BaseVoxelSizeCm);
+	FVector Quantized = QuantizeView(LogicalView, Visual.Settings.BaseVoxelSizeCm);
+	if (Visual.bHeightSurface)
+	{
+		Quantized.Z = 0.0;
+	}
 	if (Quantized.ContainsNaN())
 	{
 		return;
+	}
+	if (Visual.bHeightSurface)
+	{
+		Visual.DesiredHeightDetailView = SampleHeightDetailView(LogicalView, Quantized, Visual);
 	}
 	if (Visual.LastSubmittedView
 		&& OutsideReplacementWindow(Visual.LastSubmittedView.GetValue(), Quantized, Visual.Settings))
@@ -86,6 +205,7 @@ void AVoxelLandWorld::UpdateM7Demand(const FVector& LogicalView)
 		}
 	}
 	if (!Visual.LastSubmittedView || Quantized != Visual.LastSubmittedView.GetValue()
+		|| Visual.DesiredHeightDetailView != Visual.LastSubmittedHeightDetailView
 		|| (Visual.Cancel && Visual.Cancel->bCancelled.Load()))
 	{
 		Visual.DesiredView = Quantized;
@@ -110,6 +230,7 @@ void AVoxelLandWorld::DispatchM7Revision()
 	auto Request = MakeShared<FM7RenderRequest, ESPMode::ThreadSafe>();
 	Request->Settings = Visual.Settings;
 	Request->Settings.ViewCm = Visual.DesiredView.GetValue();
+	Request->Settings.HeightDetailViewCm = Visual.DesiredHeightDetailView;
 	Request->Previous = Visual.Published;
 	Request->Appearance = State->Appearance;
 
@@ -125,6 +246,7 @@ void AVoxelLandWorld::DispatchM7Revision()
 	Visual.Ticket = Job.Ticket;
 	Visual.Cancel = Job.Cancel;
 	Visual.LastSubmittedView = Request->Settings.ViewCm;
+	Visual.LastSubmittedHeightDetailView = Request->Settings.HeightDetailViewCm;
 	Visual.DesiredView.Reset();
 	{
 		FScopeLock Lock(&State->Work->Mutex);
@@ -169,6 +291,7 @@ void AVoxelLandWorld::AcceptM7Completion(const FCompletion& Done)
 	Visual->Staged = Done.M7Visual;
 	Visual->StagedTicket = Done.Job.Ticket;
 	Visual->NextDraw = 0;
+	FindReusableHeightRegions(*Visual, State->RegionDimensions);
 }
 
 void AVoxelLandWorld::DiscardM7Staging()
@@ -178,12 +301,10 @@ void AVoxelLandWorld::DiscardM7Staging()
 	Visual.Staged.Reset();
 	Visual.StagedTicket = 0;
 	Visual.NextDraw = 0;
-	for (const auto& Pair : Retired)
+	Visual.ReusableStagedRegions.Reset();
+	for (const TPair<FVoxelLandChunkKey, TWeakObjectPtr<AVoxelLandRegion>>& Pair : Retired)
 	{
-		if (AVoxelLandRegion* Region = Pair.Value.Get())
-		{
-			Region->Destroy();
-		}
+		Visual.RetiredRegions.Add(Pair.Value);
 	}
 }
 
@@ -192,7 +313,32 @@ void AVoxelLandWorld::AdvanceM7Publication()
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_StageM7VisualRevision);
 	FM7VisualState* Visual = State ? State->M7Visual.Get() : nullptr;
 	UWorld* World = GetWorld();
-	if (!Visual || !Visual->Staged || !World || World->bIsTearingDown)
+	if (!Visual || !World || World->bIsTearingDown)
+	{
+		return;
+	}
+	constexpr int32 RetirementsPerTick = 2;
+	constexpr double StageSecondsPerTick = 0.001;
+	const double Deadline = FPlatformTime::Seconds() + StageSecondsPerTick;
+	for (int32 Index = 0; Index < RetirementsPerTick && !Visual->RetiredRegions.IsEmpty(); ++Index)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_RetireClipmapRegion);
+		const uint64 RetirementEpoch = ConfigurationEpoch;
+		const TWeakObjectPtr<AVoxelLandRegion> WeakRegion = Visual->RetiredRegions.Pop(EAllowShrinking::No);
+		if (AVoxelLandRegion* Region = WeakRegion.Get())
+		{
+			Region->Destroy();
+		}
+		if (!State || ConfigurationEpoch != RetirementEpoch)
+		{
+			return;
+		}
+		if (FPlatformTime::Seconds() >= Deadline)
+		{
+			break;
+		}
+	}
+	if (!Visual->Staged)
 	{
 		return;
 	}
@@ -210,18 +356,32 @@ void AVoxelLandWorld::AdvanceM7Publication()
 		Visual->PublishedTicket = Ticket;
 		Visual->Staged.Reset();
 		Visual->StagedTicket = 0;
+		Visual->ReusableStagedRegions.Reset();
 		M7FallbackRefinements = Revision->RefinedLeaves;
 		M7ClipmapError.Reset();
 		return;
 	}
 
 	constexpr int32 DrawsPerTick = 4;
-	const int32 Stop = FMath::Min(Revision->Draws.Num(), Visual->NextDraw + DrawsPerTick);
-	while (Visual->NextDraw < Stop)
+	constexpr int64 StagedBytesPerTick = 512 * 1024;
+	int32 StagedDraws = 0;
+	int64 StagedBytes = 0;
+	while (Visual->NextDraw < Revision->Draws.Num() && StagedDraws < DrawsPerTick)
 	{
 		const FM7Draw& Draw = Revision->Draws[Visual->NextDraw];
-		const FVoxelLandChunkKey RegionKey{
-			VoxelLandCoordinates::RegionOf(Draw.Key.Coordinate, State->RegionDimensions), Draw.Key.LOD};
+		const FVoxelLandChunkKey RegionKey = DrawRegionKey(Draw, State->RegionDimensions);
+		if (Visual->ReusableStagedRegions.Contains(RegionKey))
+		{
+			++Visual->NextDraw;
+			continue;
+		}
+		const int64 DrawBytes = EstimateStagedBytes(Draw.Terrain) + EstimateStagedBytes(Draw.Curtain);
+		if (StagedDraws > 0 && (StagedBytes + DrawBytes > StagedBytesPerTick || FPlatformTime::Seconds() >= Deadline))
+		{
+			break;
+		}
+		++StagedDraws;
+		StagedBytes += DrawBytes;
 		AVoxelLandRegion* Region = Visual->StagedRegions.FindRef(RegionKey).Get();
 		if (!Region)
 		{
@@ -244,7 +404,14 @@ void AVoxelLandWorld::AdvanceM7Publication()
 				DiscardM7Staging();
 				return;
 			}
-			Region->SetActorHiddenInGame(true);
+			if (Revision->bHeightSurface)
+			{
+				Region->BeginHeightClipmapStaging();
+			}
+			else
+			{
+				Region->SetActorHiddenInGame(true);
+			}
 			Visual->StagedRegions.Add(RegionKey, Region);
 		}
 		const bool bTerrainReady =
@@ -273,6 +440,20 @@ void AVoxelLandWorld::AdvanceM7Publication()
 	{
 		return;
 	}
+	bool bNeedsRestaging = false;
+	for (TSet<FVoxelLandChunkKey>::TIterator It = Visual->ReusableStagedRegions.CreateIterator(); It; ++It)
+	{
+		if (!Visual->Regions.FindRef(*It).IsValid())
+		{
+			It.RemoveCurrent();
+			bNeedsRestaging = true;
+		}
+	}
+	if (bNeedsRestaging)
+	{
+		Visual->NextDraw = 0;
+		return;
+	}
 	if (!AllRegionsValid(Visual->StagedRegions))
 	{
 		M7ClipmapError = TEXT("An M7 staged render region was retired before publication");
@@ -283,8 +464,17 @@ void AVoxelLandWorld::AdvanceM7Publication()
 
 	// The full replacement has validated components before any old region is
 	// hidden or retired. Both terrain and skirt have separate render payloads.
+	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_SwapClipmapRegions);
 	FM7Regions Old = MoveTemp(Visual->Regions);
 	Visual->Regions = MoveTemp(Visual->StagedRegions);
+	for (const FVoxelLandChunkKey& Key : Visual->ReusableStagedRegions)
+	{
+		TWeakObjectPtr<AVoxelLandRegion> Region;
+		if (Old.RemoveAndCopyValue(Key, Region))
+		{
+			Visual->Regions.Add(Key, Region);
+		}
+	}
 	Visual->Published = Revision;
 	Visual->PublishedTicket = Ticket;
 	Visual->Staged.Reset();
@@ -293,28 +483,49 @@ void AVoxelLandWorld::AdvanceM7Publication()
 	M7PublishedLeafCount = Revision->Layout.Leaves.Num();
 	M7FallbackRefinements = Revision->RefinedLeaves;
 	M7ClipmapError.Reset();
-	for (const auto& Pair : Visual->Regions)
+	TArray<TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>> Show;
+	TArray<TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>> Hide;
+	for (const TPair<FVoxelLandChunkKey, TWeakObjectPtr<AVoxelLandRegion>>& Pair : Visual->Regions)
 	{
-		AVoxelLandRegion* Region = Pair.Value.Get();
-		Regions.Add(Region);
-		Region->SetTerrainMaterial(TerrainMaterial);
-		Region->SetActorHiddenInGame(State->HiddenRegions.Contains(Pair.Key.Coordinate));
+		if (!Visual->ReusableStagedRegions.Contains(Pair.Key))
+		{
+			AVoxelLandRegion* Region = Pair.Value.Get();
+			Regions.Add(Region);
+			Region->SetTerrainMaterial(TerrainMaterial);
+			const bool bVisible = !State->HiddenRegions.Contains(Pair.Key.Coordinate);
+			if (TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Visibility = Region->SetHeightClipmapVisible(bVisible))
+			{
+				if (bVisible)
+				{
+					Show.Add(MoveTemp(Visibility));
+				}
+			}
+			else
+			{
+				Region->SetActorHiddenInGame(!bVisible);
+			}
+		}
 	}
-	for (const auto& Pair : Old)
+	Visual->ReusableStagedRegions.Reset();
+	for (const TPair<FVoxelLandChunkKey, TWeakObjectPtr<AVoxelLandRegion>>& Pair : Old)
 	{
 		if (AVoxelLandRegion* Region = Pair.Value.Get())
 		{
 			Regions.Remove(Region);
-			Region->SetActorHiddenInGame(true);
+			if (TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> Visibility = Region->SetHeightClipmapVisible(false))
+			{
+				Hide.Add(MoveTemp(Visibility));
+			}
+			else
+			{
+				Region->SetActorHiddenInGame(true);
+			}
+			Visual->RetiredRegions.Add(Pair.Value);
 		}
 	}
-	for (const auto& Pair : Old)
-	{
-		if (AVoxelLandRegion* Region = Pair.Value.Get())
-		{
-			Region->Destroy();
-		}
-	}
+#if !UE_SERVER
+	UVoxelLandChunkComponent::CommitClipmapVisibility(MoveTemp(Show), MoveTemp(Hide));
+#endif
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

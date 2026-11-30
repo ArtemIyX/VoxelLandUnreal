@@ -2,10 +2,13 @@
 #include "Rendering/Materials/VoxelLandTerrainMaterial.h"
 #include "DynamicMeshBuilder.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/Engine.h"
 #include "LocalVertexFactory.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialRenderProxy.h"
 #include "PrimitiveSceneProxy.h"
 #include "PrimitiveViewRelevance.h"
+#include "RenderingThread.h"
 #include "RHIResourceUtils.h"
 #include "SceneManagement.h"
 #include "StaticMeshResources.h"
@@ -33,7 +36,8 @@ public:
 	{
 	public:
 		FVoxelLandChunkProxy(
-			UVoxelLandChunkComponent* Component, TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> InMesh
+			UVoxelLandChunkComponent* Component, TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> InMesh,
+			TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> InClipmapVisibilityState
 #if WITH_EDITOR
 			,
 			TSharedPtr<FVoxelLandPreviewUploadObservation, ESPMode::ThreadSafe> InObservation
@@ -41,6 +45,7 @@ public:
 			)
 			: FPrimitiveSceneProxy(Component)
 			, Mesh(MoveTemp(InMesh))
+			, ClipmapVisibilityState(MoveTemp(InClipmapVisibilityState))
 			, Factory(GetScene().GetFeatureLevel(), "VoxelLandChunk")
 #if WITH_EDITOR
 			, UploadObservation(MoveTemp(InObservation))
@@ -124,6 +129,20 @@ public:
 		virtual void GetDynamicMeshElements(const TArray<const FSceneView*>& Views, const FSceneViewFamily& ViewFamily,
 			uint32 VisibilityMap, FMeshElementCollector& Collector) const override
 		{
+			if (!IsClipmapVisible())
+			{
+				return;
+			}
+			const bool bWireframe =
+				AllowDebugViewmodes() && ViewFamily.EngineShowFlags.Wireframe && GEngine && GEngine->WireframeMaterial;
+			const FMaterialRenderProxy* DrawMaterial = MaterialProxy;
+			if (bWireframe)
+			{
+				FColoredMaterialRenderProxy* WireframeProxy = new FColoredMaterialRenderProxy(
+					GEngine->WireframeMaterial->GetRenderProxy(), FLinearColor(0.0f, 0.5f, 1.0f));
+				Collector.RegisterOneFrameMaterialProxy(WireframeProxy);
+				DrawMaterial = WireframeProxy;
+			}
 			for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
 			{
 				if (!(VisibilityMap & (1u << ViewIndex)))
@@ -132,11 +151,12 @@ public:
 				}
 				FMeshBatch& Batch = Collector.AllocateMesh();
 				Batch.VertexFactory = &Factory;
-				Batch.MaterialRenderProxy = MaterialProxy;
+				Batch.MaterialRenderProxy = DrawMaterial;
+				Batch.bWireframe = bWireframe;
 				// Surface Nets triangles follow the outward density gradient. Unreal's
 				// rasterizer front-face convention requires the opposite cull mode.
 				Batch.ReverseCulling = !IsLocalToWorldDeterminantNegative();
-				Batch.CastShadow = IsShadowCast(Views[ViewIndex]);
+				Batch.CastShadow = !bWireframe && IsShadowCast(Views[ViewIndex]);
 				Batch.Type = PT_TriangleList;
 				Batch.DepthPriorityGroup = SDPG_World;
 				FMeshBatchElement& Element = Batch.Elements[0];
@@ -153,6 +173,10 @@ public:
 		virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override
 		{
 			FPrimitiveViewRelevance Result;
+			if (!IsClipmapVisible())
+			{
+				return Result;
+			}
 			Result.bDrawRelevance = IsShown(View);
 			Result.bDynamicRelevance = true;
 			Result.bShadowRelevance = IsShadowCast(View);
@@ -172,7 +196,10 @@ public:
 		virtual uint32 GetMemoryFootprint() const override { return sizeof(*this) + GetAllocatedSize(); }
 
 	private:
+		bool IsClipmapVisible() const { return !ClipmapVisibilityState || ClipmapVisibilityState->Load(); }
+
 		TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh;
+		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> ClipmapVisibilityState;
 		FStaticMeshVertexBuffers Buffers;
 		FVoxelLandIndexBuffer IndexBuffer;
 		FLocalVertexFactory Factory;
@@ -222,6 +249,36 @@ bool UVoxelLandChunkComponent::SetMesh(TSharedPtr<const FVoxelLandMeshData, ESPM
 	return true;
 }
 
+void UVoxelLandChunkComponent::SetClipmapVisibilityState(TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> State)
+{
+	check(IsInGameThread() && !IsRegistered());
+	ClipmapVisibilityState = MoveTemp(State);
+}
+
+void UVoxelLandChunkComponent::CommitClipmapVisibility(TArray<TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>> Show,
+	TArray<TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>> Hide)
+{
+	check(IsInGameThread());
+	if (Show.IsEmpty() && Hide.IsEmpty())
+	{
+		return;
+	}
+	ENQUEUE_RENDER_COMMAND(VoxelLandCommitClipmapVisibility)
+	([Show = MoveTemp(Show), Hide = MoveTemp(Hide)](FRHICommandListImmediate&) {
+		TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_CommitClipmapVisibility);
+		for (const TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>& State : Hide)
+		{
+			check(State.IsValid());
+			State->Store(false);
+		}
+		for (const TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe>& State : Show)
+		{
+			check(State.IsValid());
+			State->Store(true);
+		}
+	});
+}
+
 void UVoxelLandChunkComponent::ClearMesh()
 {
 	check(IsInGameThread());
@@ -236,7 +293,7 @@ FPrimitiveSceneProxy* UVoxelLandChunkComponent::CreateSceneProxy()
 	{
 		return nullptr;
 	}
-	return new FVoxelLandChunkComponentInternals::FVoxelLandChunkProxy(this, Mesh
+	return new FVoxelLandChunkComponentInternals::FVoxelLandChunkProxy(this, Mesh, ClipmapVisibilityState
 #if WITH_EDITOR
 		,
 		MoveTemp(PreviewUploadObservation)

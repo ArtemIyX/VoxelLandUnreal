@@ -19,6 +19,7 @@ enum class EPackageReloadPhase : uint8;
 #endif
 struct FVoxelLandM4SavedWorld;
 struct FVoxelLandWorldState;
+struct FVoxelLandCollisionWorldView;
 struct FVoxelLandTestBarrier;
 struct FVoxelLandReloadTestBarrier;
 namespace VoxelLandWorldPrivate
@@ -41,8 +42,12 @@ public:
 	void SetTerrainMaterial(UMaterialInterface* Material);
 	bool IsEmpty() const { return Components.IsEmpty() && CurtainComponents.IsEmpty(); }
 	bool IsChunkEffectivelyVisible(const FIntVector& Key) const;
+	void BeginHeightClipmapStaging();
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> SetHeightClipmapVisible(bool bVisible);
 
 private:
+	TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> HeightClipmapVisibility;
+	bool bHeightClipmapVisible = true;
 	UPROPERTY()
 	TObjectPtr<USceneComponent> Root;
 	UPROPERTY()
@@ -65,6 +70,11 @@ public:
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+#if !UE_BUILD_SHIPPING && !UE_SERVER
+	bool DescribeClipmapFlightCoverage(
+		const FVector& LogicalCamera, TConstArrayView<FVector2D> FixedProbes, uint64& LastTicket, FString& Out) const;
+	uint64 GetSettledClipmapFlightTicket(const FVector& LogicalView) const;
+#endif
 
 public:
 	virtual void Destroyed() override;
@@ -109,6 +119,15 @@ public:
 	// Data-only explicit demand is useful on dedicated servers. Keep it until ReleaseChunk.
 	bool RequestChunk(const FVoxelLandChunkKey& Key);
 	void ReleaseChunk(const FVoxelLandChunkKey& Key);
+
+	// Game-thread only. Each consumer owns its complete replacement set. Rejected updates keep the old lease.
+	[[nodiscard]] bool UpdateCollisionDemand(const FGuid& ConsumerId, TConstArrayView<FVoxelLandChunkKey> Keys);
+	// LocalBounds encloses the entire local sweep, including capsule dimensions and skin.
+	[[nodiscard]] bool UpdateCollisionDemandForBounds(const FGuid& ConsumerId, const FBox& LocalBounds);
+	void ReleaseCollisionDemand(const FGuid& ConsumerId);
+	// Pending keys are absent from the immutable view and resolve to Missing when sampled.
+	[[nodiscard]] bool CaptureCollisionView(const FGuid& ConsumerId, FVoxelLandCollisionWorldView& Out) const;
+	[[nodiscard]] bool IsCollisionViewCurrent(const FVoxelLandCollisionWorldView& View) const;
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Data")
 	bool RequestDataChunk(FIntVector Coordinate);
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Data")
@@ -120,6 +139,7 @@ public:
 	UFUNCTION(BlueprintPure, Category = "VoxelLand|Data")
 	bool GetDataChunkError(FIntVector Coordinate, FString& OutError) const;
 	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> FindChunk(const FVoxelLandChunkKey& Key) const;
+	// A planar height clipmap uses Z=0 for the visibility of each XY terrain region.
 	void SetRegionHidden(FIntVector Region, bool bRegionHidden);
 	void SetTerrainMaterial(UMaterialInterface* Material);
 	[[nodiscard]] bool SetMaterialWorldSignals(
@@ -210,6 +230,7 @@ private:
 	void AdvanceM7Publication();
 	void DiscardM7Staging();
 	void RetireChunk(const FVoxelLandChunkKey& Key);
+	bool CanRequestChunk(const FVoxelLandChunkKey& Key, bool bLogRejection = false) const;
 	void PumpCompletions();
 	void Dispatch();
 	void HandleWorldBeginTearDown(UWorld* World);

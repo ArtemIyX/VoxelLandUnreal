@@ -122,6 +122,8 @@ public:
 	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> FindChunk(const FVoxelLandChunkKey& Key) const;
 	void SetRegionHidden(FIntVector Region, bool bRegionHidden);
 	void SetTerrainMaterial(UMaterialInterface* Material);
+	[[nodiscard]] bool SetMaterialWorldSignals(
+		TSharedPtr<const class FVoxelLandWorldSignalSnapshot, ESPMode::ThreadSafe> Signals, FString& Error);
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand")
 	void DumpStats() const;
 #if WITH_DEV_AUTOMATION_TESTS
@@ -195,7 +197,8 @@ private:
 	bool InitializeDirectDensity(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
 	bool InitializeAuthoredM4(UVoxelLandWorldConfig* Settings, FIntVector StartupChunk);
 	bool TryInitialize(TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator,
-		const FVoxelLandChunkKey* Startup = nullptr, TArray<uint8> M6Identity = {});
+		const FVoxelLandChunkKey* Startup = nullptr, TArray<uint8> M6Identity = {},
+		TSharedPtr<const struct FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance = nullptr);
 	bool ConfigureClipmap(FVoxelLandWorldState& Candidate);
 	bool QueueStartupChunk(FVoxelLandWorldState& Candidate, const FVoxelLandChunkKey& Startup);
 	bool StartTerrainWorkers(FVoxelLandWorldState& Candidate);
@@ -231,6 +234,11 @@ private:
 	TFuture<void> InitializationTask;
 	TSharedPtr<FVoxelLandDemoJob, ESPMode::ThreadSafe> PendingDemo;
 	TFuture<void> DemoTask;
+	TSharedPtr<const FVoxelLandWorldSignalSnapshot, ESPMode::ThreadSafe> MaterialWorldSignals;
+	UPROPERTY(Transient)
+	TObjectPtr<UVoxelLandWorldConfig> MaterialWorldConfig;
+	FGuid ActiveMaterialLayout;
+	TArray<uint8> ActiveMaterialSourceIdentity;
 	uint64 ConfigurationEpoch = 0;
 	bool bLifecycleEnded = false;
 	FDelegateHandle WorldTearDownHandle;

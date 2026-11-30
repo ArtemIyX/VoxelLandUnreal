@@ -22,7 +22,9 @@ class SVoxelLandPreviewViewport;
 class SGraphActionMenu;
 class UVoxelLandChunkComponent;
 class UMaterialInterface;
+class UVoxelLandMaterialSetup;
 class UTexture2D;
+struct FVoxelLandMaterialAppearance;
 struct FVoxelLandM4StageStats;
 struct FVoxelLandM4WorldSnapshot;
 class UVoxelLandWorldConfig;
@@ -35,6 +37,7 @@ class FPackageReloadedEvent;
 enum class EPackageReloadPhase : uint8;
 struct FEdGraphEditAction;
 struct FPropertyChangedEvent;
+class FVoxelLandWorldSignalSnapshot;
 class FTransactionObjectEvent;
 struct FVoxelLandReloadTestBarrier;
 struct FVoxelLandZoneProfile;
@@ -53,6 +56,7 @@ public:
 	void Open(UVoxelLandTerrainGraph* InAsset, EToolkitMode::Type Mode, const TSharedPtr<IToolkitHost>& Host);
 	static bool StoreCompiledProgram(UVoxelLandTerrainGraph& Graph, FVoxelLandSerializedProgram&& Payload);
 	void Stop();
+	void SetMaterialPreviewSignals(TSharedPtr<const FVoxelLandWorldSignalSnapshot, ESPMode::ThreadSafe> Signals);
 	// Stop editor-owned asynchronous work and delegates without closing the
 	// toolkit or tearing down its preview world.
 	void QuiesceForModuleShutdown();
@@ -85,6 +89,7 @@ public:
 	void SetSettingsPickerForTests(UVoxelLandWorldConfig* Settings);
 	FString GetMaterialPickerPathForTests() const { return MaterialPickerPath(); }
 	UMaterialInterface* GetEffectiveMaterialForTests() const { return PreviewMaterial; }
+	bool HasPublishedAppearanceForTests() const { return PublishedAppearance.IsValid(); }
 	FString GetSettingsPickerPathForTests() const { return SettingsPickerPath(); }
 	void SetDiagnosticForTests(const FVoxelLandGraphDiagnostic& InDiagnostic) { ErrorDiagnostic = InDiagnostic; }
 	const FVoxelLandGraphDiagnostic& GetDiagnosticForTests() const { return ErrorDiagnostic; }
@@ -128,6 +133,12 @@ public:
 		StartM4Preview();
 	}
 	bool HasM4PreviewWorkForTests() const { return PreviewWork.IsValid(); }
+	bool HasMaterialProbeForTests() const { return NoiseTexture != nullptr; }
+	void SelectMaterialProbeForTests(UVoxelLandWorldConfig* Config, FGuid Node, FGuid Pin)
+	{
+		PreviewSettings = Config;
+		SelectPinSlice(Node, Pin, TEXT("Test material mask"));
+	}
 	void RequestCompileForTests() { RequestCompile(); }
 	void SelectNamedOutputForTests(FGuid Id, const FString& Name) { SelectNamedOutput(Id, Name); }
 	bool HasCompileWorkForTests() const { return CompileWork.IsValid(); }
@@ -149,6 +160,8 @@ public:
 private:
 	TSharedRef<SDockTab> SpawnGraph(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnDetails(const FSpawnTabArgs& Args);
+	TSharedRef<SWidget> BuildMaterialBindingMenu();
+	void RefreshTerrainSignalLabels();
 	TSharedRef<SDockTab> SpawnDiagnostics(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnPreview(const FSpawnTabArgs& Args);
 	TSharedRef<SDockTab> SpawnOutputs(const FSpawnTabArgs& Args);
@@ -223,7 +236,9 @@ private:
 	FString MaterialPickerPath() const;
 	FString SettingsPickerPath() const;
 	void ApplyPreviewMaterial(UMaterialInterface* Material);
-	void ApplyMaterialSetup();
+	void ApplyMaterialSetup(bool bRestartPreview = true);
+	void RefreshTerrainMaterial(const TSoftObjectPtr<UVoxelLandMaterialSetup>& SetupPath, bool bRestartPreview);
+	bool CaptureTerrainMaterial(const UVoxelLandWorldConfig& Config, FVoxelLandPreviewWork& Work);
 	void SettingsChanged(const FAssetData& Settings);
 	void PreviewPropertiesChanged(const FPropertyChangedEvent& Event);
 	void SynchronizePreviewSettings(bool bApplyChanges);
@@ -239,6 +254,7 @@ private:
 	void PollFunctionPalette();
 	void ProcessCompileWork();
 	void ProcessPreviewWork();
+	bool IsPreviewWorkCurrent(const FVoxelLandPreviewWork& Work) const;
 	void PollPreviewFence();
 	bool PublishPreview(const FVoxelLandPreviewWork& Finished);
 	void UpdateTerrainPreviewDetails(const FVoxelLandPreviewWork& Finished);
@@ -257,6 +273,12 @@ private:
 	TSharedPtr<SVoxelLandPreviewViewport> PreviewViewport;
 	TArray<TObjectPtr<UVoxelLandChunkComponent>> PreviewComponents;
 	TObjectPtr<UMaterialInterface> PreviewMaterial = nullptr;
+	TObjectPtr<UMaterialInterface> PendingTerrainMaterial = nullptr;
+	TSharedPtr<const FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> PublishedAppearance;
+	FGuid PendingMaterialLayout;
+	FGuid PublishedMaterialLayout;
+	FString PendingMaterialDiagnostic;
+	bool bHasExplicitPreviewMaterial = false;
 	TObjectPtr<UTexture2D> NoiseTexture = nullptr;
 	FSlateBrush NoiseBrush;
 	bool bShowingScalarPreview = false;
@@ -267,6 +289,7 @@ private:
 	TSoftObjectPtr<UMaterialInterface> SelectedPreviewMaterial;
 	TSoftObjectPtr<UVoxelLandWorldConfig> SelectedPreviewSettings;
 	TObjectPtr<UVoxelLandWorldConfig> PreviewSettings = nullptr;
+	TSharedPtr<const FVoxelLandWorldSignalSnapshot, ESPMode::ThreadSafe> PreviewMaterialSignals;
 	TObjectPtr<UVoxelLandWorldConfig> M4PreviewConfig = nullptr;
 	TArray<TWeakObjectPtr<UObject>> M4FunctionDependencies;
 	uint64 M4FunctionPresentationRevision = 0;

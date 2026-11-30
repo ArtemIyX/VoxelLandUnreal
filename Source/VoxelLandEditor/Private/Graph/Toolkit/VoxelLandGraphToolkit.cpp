@@ -1,5 +1,8 @@
 #include "VoxelLandGraphToolkit.h"
+#include "VoxelLandMaterialPreviewRaster.h"
 #include "Data/Graph/Sources/VoxelLandGraphOutputs.h"
+#include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
+#include "Graph/Compilation/VoxelLandMaterialGraphProgram.h"
 #include "Data/Terrain/Controls/VoxelLandControlGraph.h"
 #include "../../VoxelLandEditorBake.h"
 #include "Operators/VoxelLandOperator.h"
@@ -28,6 +31,8 @@
 #include "Data/Terrain/Worlds/VoxelLandTerrainWorldSnapshot.h"
 #include "World/Terrain/Worlds/VoxelLandTerrainPreparation.h"
 #include "Data/Assets/Materials/VoxelLandMaterialSetup.h"
+#include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
+#include "Data/Meshing/VoxelLandMaterialAppearance.h"
 #include "Data/Graph/Schema/VoxelLandBuiltinNode.h"
 #include "Data/Graph/Schema/VoxelLandGraphFunctionCapture.h"
 #include "Data/Graph/Schema/VoxelLandGraphFunctionId.h"
@@ -37,8 +42,11 @@
 #include "Graph/Compilation/VoxelLandGraphCompiler.h"
 #include "Graph/Serialization/VoxelLandProgramCodec.h"
 #include "Generation/Meshing/VoxelLandMeshing.h"
+#include "Generation/Meshing/VoxelLandMaterialMeshing.h"
 #include "Rendering/Components/VoxelLandChunkComponent.h"
 #include "Rendering/Diagnostics/VoxelLandPreviewUploadObservation.h"
+#include "Rendering/Materials/VoxelLandTerrainMaterial.h"
+#include "Rendering/Materials/VoxelLandTerrainPresentationResolver.h"
 #include "HAL/IConsoleManager.h"
 #include "AdvancedPreviewScene.h"
 #include "AssetRegistry/AssetData.h"
@@ -86,6 +94,16 @@ public:
 	static const UVoxelLandWorldConfig* LoadExampleConfig(const UVoxelLandTerrainGraph& Graph)
 	{
 		const FString Package = Graph.GetOutermost()->GetName();
+		if (Package == TEXT("/VoxelLand/Examples/TerrainMaterials/MG_GrassPatches"))
+		{
+			return LoadObject<UVoxelLandWorldConfig>(
+				nullptr, TEXT("/VoxelLand/Examples/TerrainMaterials/WC_GrassPatches.WC_GrassPatches"));
+		}
+		if (Package == TEXT("/VoxelLand/Examples/TerrainMaterials/MG_MountainGrassPatches"))
+		{
+			return LoadObject<UVoxelLandWorldConfig>(
+				nullptr, TEXT("/VoxelLand/Examples/TerrainMaterials/WC_MountainGrassPatches.WC_MountainGrassPatches"));
+		}
 		const FString ExamplePrefix = TEXT("/VoxelLand/Examples/TG_");
 		if (!Package.StartsWith(ExamplePrefix))
 		{
@@ -108,19 +126,31 @@ public:
 		{
 			UVoxelLandWorldConfig* Settings = DuplicateObject<UVoxelLandWorldConfig>(Source, GetTransientPackage());
 			Settings->SetFlags(RF_Transient | RF_Transactional);
+			if (Graph && Graph->GraphRole == EVoxelLandGraphRole::Material)
+			{
+				Settings->MaterialGraph = Graph;
+			}
 			return Settings;
 		}
 		UVoxelLandWorldConfig* Settings =
 			NewObject<UVoxelLandWorldConfig>(GetTransientPackage(), NAME_None, RF_Transient | RF_Transactional);
 		Settings->TerrainSource = EVoxelLandTerrainSource::DirectDensity;
-		Settings->Graph = Graph;
+		if (Graph && Graph->GraphRole == EVoxelLandGraphRole::Material)
+		{
+			Settings->MaterialGraph = Graph;
+		}
+		else
+		{
+			Settings->Graph = Graph;
+		}
 		return Settings;
 	}
 
 	static bool IsPreviewOutput(const FGuid& Operator)
 	{
 		return FVoxelLandGraphOutputs::IsNamedOutput(Operator)
-			|| Operator == VoxelLandBuiltinNodeId(EVoxelLandBuiltinNode::DensityOutput);
+			|| Operator == VoxelLandBuiltinNodeId(EVoxelLandBuiltinNode::DensityOutput)
+			|| Operator == VoxelLandBuiltinNodeId(EVoxelLandBuiltinNode::SurfaceMaterialOutput);
 	}
 
 	static bool IsDefaultHeightOutput(const FVoxelLandGraphNodeRecord& Node)
@@ -232,6 +262,10 @@ public:
 		{
 			return EVoxelLandGraphValueType::Bool;
 		}
+		if (Pin.PinType.PinCategory == TEXT("surface"))
+		{
+			return EVoxelLandGraphValueType::Surface;
+		}
 		if (Pin.PinType.PinCategory == TEXT("int"))
 		{
 			return EVoxelLandGraphValueType::Int32;
@@ -245,6 +279,10 @@ public:
 		{
 			return TEXT("bool");
 		}
+		if (Type == EVoxelLandGraphValueType::Surface)
+		{
+			return TEXT("surface");
+		}
 		return Type == EVoxelLandGraphValueType::Int32 ? FName(TEXT("int")) : FName(TEXT("float"));
 	}
 
@@ -254,7 +292,7 @@ public:
 		Record.Name = Pin.PinName.ToString();
 		Record.bOutput = Pin.Direction == EGPD_Output;
 		Record.Type = PinType(Pin);
-		if (Record.bOutput)
+		if (Record.bOutput || Record.Type == EVoxelLandGraphValueType::Surface)
 		{
 			return true;
 		}
@@ -352,6 +390,22 @@ public:
 		{
 			FVoxelLandGraphOutputs::SetName(Record, Node.OutputName.TrimStartAndEnd());
 		}
+		if (Node.Kind == int32(EVoxelLandBuiltinNode::Surface))
+		{
+			Record.SurfaceAsset = Node.SurfaceMaterial.ToSoftObjectPath();
+			const UVoxelLandSurfaceMaterial* Surface = Node.SurfaceMaterial.LoadSynchronous();
+			FVoxelLandMaterialGraphProgram::WriteGuid(Surface ? Surface->SurfaceId : FGuid(), Record.Configuration);
+		}
+		if (Node.Kind == int32(EVoxelLandBuiltinNode::TerrainSignal))
+		{
+			FVoxelLandMaterialGraphProgram::WriteGuid(Node.TerrainSignalOutputId, Record.Configuration);
+		}
+		if (Node.Kind == int32(EVoxelLandBuiltinNode::WorldSignal))
+		{
+			const FTCHARToUTF8 Name(*Node.WorldSignalName.ToString());
+			Record.Configuration.Reset();
+			Record.Configuration.Append(reinterpret_cast<const uint8*>(Name.Get()), Name.Length());
+		}
 		Record.FunctionPath = Node.FunctionPath;
 		for (const UEdGraphPin* Pin : Node.Pins)
 		{
@@ -407,6 +461,31 @@ public:
 		return true;
 	}
 
+	static UVoxelLandMaterialPalette* GetPreviewPalette(const TSoftObjectPtr<UVoxelLandMaterialSetup>& SetupPath)
+	{
+		const UVoxelLandMaterialSetup* Setup = SetupPath.Get();
+		return Setup ? Setup->Palette.Get() : nullptr;
+	}
+
+	static bool IsSameMaterialAppearance(
+		const FVoxelLandMaterialAppearance& Left, const FVoxelLandMaterialAppearance& Right)
+	{
+		if (Left.SlotCount != Right.SlotCount || Left.Rules.Num() != Right.Rules.Num())
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Left.Rules.Num(); ++Index)
+		{
+			const FVoxelLandResolvedMaterialRule& A = Left.Rules[Index];
+			const FVoxelLandResolvedMaterialRule& B = Right.Rules[Index];
+			if (A.Slot != B.Slot || A.Input != B.Input || A.Threshold != B.Threshold || A.BlendWidth != B.BlendWidth)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
 	class FVoxelLandPreviewJob
 	{
 	public:
@@ -414,7 +493,7 @@ public:
 
 		static bool Run(const FVoxelLandGraphSnapshot& Snapshot, const FVoxelLandSerializedProgram& Payload, int64 Seed,
 			const FVoxelLandZoneProfile& Profile, int32 HorizontalRadius, int32 VerticalRadius,
-			const TOptional<FVoxelLandDensityBounds>& Bounds,
+			const TOptional<FVoxelLandDensityBounds>& Bounds, const FVoxelLandMaterialAppearance* Appearance,
 			const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel, FResult& Meshes, FString& Error
 #if WITH_DEV_AUTOMATION_TESTS
 			,
@@ -477,7 +556,7 @@ public:
 					for (int32 X = Min.X; X < Max.X; ++X)
 					{
 						if (!Generate(*Generator, *Worker, Scratch, FIntVector(X, Y, Z), Profile.VoxelSizeCm, Cancel,
-								Meshes, Error))
+								Meshes, Error, Appearance))
 						{
 							return false;
 						}
@@ -490,7 +569,8 @@ public:
 		static bool RunPreparedRange(const TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& Generator,
 			int32 HorizontalRadius, int32 MinZ, int32 MaxZ,
 			const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel, FResult& Meshes, FString& Error,
-			uint64 MaxRetainedMeshBytes = MAX_uint64, FIntPoint CenterXY = FIntPoint::ZeroValue)
+			uint64 MaxRetainedMeshBytes = MAX_uint64, FIntPoint CenterXY = FIntPoint::ZeroValue,
+			const FVoxelLandMaterialAppearance* Appearance = nullptr)
 		{
 			if (!Generator || Cancel->Load())
 			{
@@ -512,15 +592,16 @@ public:
 					{
 						const int32 PreviousCount = Meshes.Num();
 						if (!Generate(*Generator, *Worker, Scratch, FIntVector(CenterXY.X + X, CenterXY.Y + Y, Z),
-								Generator->GetProfile().VoxelSizeCm, Cancel, Meshes, Error))
+								Generator->GetProfile().VoxelSizeCm, Cancel, Meshes, Error, Appearance))
 						{
 							return false;
 						}
 						if (Meshes.Num() > PreviousCount)
 						{
 							const FVoxelLandMeshData& Mesh = *Meshes.Last().Value;
-							RetainedMeshBytes +=
-								uint64(Mesh.Vertices.GetAllocatedSize()) + uint64(Mesh.Indices.GetAllocatedSize());
+							RetainedMeshBytes += uint64(Mesh.Vertices.GetAllocatedSize())
+											   + uint64(Mesh.Indices.GetAllocatedSize())
+											   + uint64(Mesh.MaterialBlend.GetAllocatedSize());
 							if (RetainedMeshBytes + uint64(Meshes.GetAllocatedSize()) > MaxRetainedMeshBytes)
 							{
 								Error = TEXT("Inspection mesh buffers exceed the 64 MiB retention limit.");
@@ -536,7 +617,8 @@ public:
 	private:
 		static bool Generate(const FVoxelLandGenerator& Generator, FVoxelLandWorkerContext& Worker,
 			FVoxelLandMeshingScratch& Scratch, FIntVector Position, float VoxelSize,
-			const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel, FResult& Meshes, FString& Error)
+			const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel, FResult& Meshes, FString& Error,
+			const FVoxelLandMaterialAppearance* Appearance)
 		{
 			if (Cancel->Load())
 			{
@@ -562,6 +644,18 @@ public:
 			}
 			if (!Mesh->Indices.IsEmpty())
 			{
+				if (Appearance
+					&& !FVoxelLandMaterialMeshing::Pack(*Mesh, *Appearance,
+						VoxelLandMeshCoordinates::RenderOrigin(Position, VoxelSize),
+						[&Cancel] { return Cancel->Load(); }))
+				{
+					Error = TEXT("Preview material packing failed or was cancelled.");
+					return false;
+				}
+				if (Cancel->Load())
+				{
+					return false;
+				}
 				Meshes.Emplace(Position, Mesh);
 			}
 			return true;
@@ -730,6 +824,23 @@ public:
 class FVoxelLandPreviewWork
 {
 public:
+	void BuildMaterialProbe(TFunctionRef<bool()> IsCancelled)
+	{
+		if (!bSuccess || !MaterialDebugNode.IsValid())
+		{
+			return;
+		}
+		bNoise2D = true;
+		bSuccess = Appearance
+				&& FVoxelLandMaterialPreviewRaster::Build(
+					Meshes, VoxelSize, *Appearance, MaterialDebugNode, IsCancelled, NoisePixels, NoiseMin, NoiseMax);
+		if (!bSuccess)
+		{
+			Error = TEXT("Could not sample this material output on the preview terrain.");
+		}
+	}
+
+	FGuid MaterialDebugNode;
 	TAtomic<bool> Done{false};
 	uint64 PreviewRevision = 0;
 	uint64 SourceRevision = 0;
@@ -769,6 +880,7 @@ public:
 #if WITH_DEV_AUTOMATION_TESTS
 	int64 SeedForTests = 0;
 #endif
+	TSharedPtr<const FVoxelLandMaterialAppearance, ESPMode::ThreadSafe> Appearance;
 	FVoxelLandGraphToolkitOperations::FVoxelLandPreviewJob::FResult Meshes;
 };
 
@@ -862,6 +974,7 @@ void FVoxelLandGraphToolkit::AddReferencedObjects(FReferenceCollector& Collector
 	Collector.AddReferencedObject(Graph);
 	Collector.AddReferencedObjects(PreviewComponents);
 	Collector.AddReferencedObject(PreviewMaterial);
+	Collector.AddReferencedObject(PendingTerrainMaterial);
 	Collector.AddReferencedObject(NoiseTexture);
 	Collector.AddReferencedObject(M4StageTexture);
 	Collector.AddReferencedObject(M4ControlsTexture);
@@ -875,7 +988,8 @@ FText FVoxelLandGraphToolkit::GetBaseToolkitName() const
 	{
 		return LOCTEXT("FunctionTitle", "Graph Function");
 	}
-	return LOCTEXT("Title", "Terrain Graph");
+	return Asset && Asset->GraphRole == EVoxelLandGraphRole::Material ? LOCTEXT("MaterialGraphTitle", "Material Graph")
+																	  : LOCTEXT("Title", "Terrain Graph");
 }
 
 bool FVoxelLandGraphToolkit::StoreCompiledProgram(UVoxelLandTerrainGraph& Graph, FVoxelLandSerializedProgram&& Payload)
@@ -917,7 +1031,7 @@ void FVoxelLandGraphToolkit::Open(
 	PreviewSettings = FVoxelLandGraphToolkitOperations::MakePreviewSettings(
 		Asset, FVoxelLandGraphToolkitOperations::LoadExampleConfig(*Asset));
 	SynchronizePreviewSettings(false);
-	ApplyMaterialSetup();
+	ApplyMaterialSetup(false);
 	CreateMirror();
 	FVoxelLandGraphSnapshot InitialSource;
 	InitialSource.SourceVersion = Asset->SourceVersion;
@@ -1182,7 +1296,90 @@ TSharedRef<SDockTab> FVoxelLandGraphToolkit::SpawnDetails(const FSpawnTabArgs&)
 										1)[SNew(SButton).Text(LOCTEXT("AddBool", "+ Bool")).OnClicked_Lambda([this] {
 										  return AddParameter(EVoxelLandGraphValueType::Bool);
 									  })]]
+				  + SVerticalBox::Slot().AutoHeight()[SNew(SComboButton)
+						  .Visibility_Lambda([this] {
+							  return Asset && Asset->GraphRole == EVoxelLandGraphRole::Material
+									   ? EVisibility::Visible
+									   : EVisibility::Collapsed;
+						  })
+						  .ButtonContent()[SNew(STextBlock).Text(LOCTEXT("MaterialBinding", "Bind Selected Node"))]
+						  .OnGetMenuContent(this, &FVoxelLandGraphToolkit::BuildMaterialBindingMenu)]
 				  + SVerticalBox::Slot().FillHeight(1)[Details.ToSharedRef()]];
+}
+
+TSharedRef<SWidget> FVoxelLandGraphToolkit::BuildMaterialBindingMenu()
+{
+	FMenuBuilder Menu(true, nullptr);
+	if (!GraphWidget || !PreviewSettings)
+	{
+		return Menu.MakeWidget();
+	}
+	const FGraphPanelSelectionSet Selection = GraphWidget->GetSelectedNodes();
+	UVoxelLandEditorNode* Node =
+		Selection.Num() == 1 ? Cast<UVoxelLandEditorNode>(*Selection.CreateConstIterator()) : nullptr;
+	if (!Node)
+	{
+		return Menu.MakeWidget();
+	}
+	const TWeakObjectPtr<UVoxelLandEditorNode> Selected(Node);
+	if (Node->Kind == int32(EVoxelLandBuiltinNode::Surface))
+	{
+		const UVoxelLandMaterialSetup* Setup = PreviewSettings->MaterialSetup.LoadSynchronous();
+		const UVoxelLandMaterialPalette* Palette = Setup ? Setup->Palette.LoadSynchronous() : nullptr;
+		if (Palette)
+		{
+			for (UVoxelLandSurfaceMaterial* Surface : Palette->Surfaces)
+			{
+				if (Surface)
+				{
+					const TSoftObjectPtr<UVoxelLandSurfaceMaterial> Ref(Surface);
+					Menu.AddMenuEntry(FText::FromString(Surface->GetName()), FText::GetEmpty(), FSlateIcon(),
+						FUIAction(FExecuteAction::CreateLambda([Selected, Ref] {
+							if (UVoxelLandEditorNode* Target = Selected.Get())
+							{
+								const FScopedTransaction Transaction(LOCTEXT("BindSurface", "Bind palette surface"));
+								Target->Modify();
+								Target->SurfaceMaterial = Ref;
+								Target->GetGraph()->NotifyGraphChanged();
+							}
+						})));
+				}
+			}
+		}
+	}
+	else if (Node->Kind == int32(EVoxelLandBuiltinNode::TerrainSignal) && PreviewSettings->Graph)
+	{
+		for (const FVoxelLandGraphNodeRecord& Output : PreviewSettings->Graph->Nodes)
+		{
+			if (FVoxelLandGraphOutputs::IsNamedOutput(Output.OperatorId) && Output.Pins.Num() == 1)
+			{
+				Menu.AddMenuEntry(FText::FromString(FVoxelLandGraphOutputs::GetName(Output)), FText::GetEmpty(),
+					FSlateIcon(),
+					FUIAction(FExecuteAction::CreateLambda([Selected, Id = Output.Id, Type = Output.Pins[0].Type,
+															   Label = FVoxelLandGraphOutputs::GetName(Output)] {
+						if (UVoxelLandEditorNode* Target = Selected.Get())
+						{
+							const FScopedTransaction Transaction(LOCTEXT("BindTerrainSignal", "Bind terrain signal"));
+							Target->Modify();
+							Target->TerrainSignalOutputId = Id;
+							Target->TerrainSignalLabel = Label;
+							if (!Target->Pins.IsEmpty())
+							{
+								UEdGraphPin* Pin = Target->Pins.Last();
+								const FName Category = FVoxelLandGraphToolkitOperations::Category(Type);
+								if (Category != Pin->PinType.PinCategory)
+								{
+									Pin->BreakAllPinLinks();
+									Pin->PinType.PinCategory = Category;
+								}
+							}
+							Target->GetGraph()->NotifyGraphChanged();
+						}
+					})));
+			}
+		}
+	}
+	return Menu.MakeWidget();
 }
 
 FReply FVoxelLandGraphToolkit::AddParameter(EVoxelLandGraphValueType Type)
@@ -1233,7 +1430,8 @@ TSharedRef<SDockTab> FVoxelLandGraphToolkit::SpawnDiagnostics(const FSpawnTabArg
 
 FText FVoxelLandGraphToolkit::StatusText() const
 {
-	return FText::FromString(MaterialDiagnostic.IsEmpty() ? Status : Status + TEXT("\n") + MaterialDiagnostic);
+	return FText::FromString(
+		bNoisePreview || MaterialDiagnostic.IsEmpty() ? Status : Status + TEXT("\n") + MaterialDiagnostic);
 }
 
 FText FVoxelLandGraphToolkit::PreviewStatusText() const
@@ -1336,7 +1534,15 @@ void FVoxelLandGraphToolkit::RebuildOutputList()
 				{
 					GraphWidget->ClearSelectionSet();
 					GraphWidget->SetNodeSelection(Selected, true);
-					SelectNamedOutput(Selected->NodeGuid, Selected->GetNodeTitle(ENodeTitleType::ListView).ToString());
+					if (Selected->Kind == int32(EVoxelLandBuiltinNode::SurfaceMaterialOutput))
+					{
+						SelectTerrainPreview();
+					}
+					else
+					{
+						SelectNamedOutput(
+							Selected->NodeGuid, Selected->GetNodeTitle(ENodeTitleType::ListView).ToString());
+					}
 				}
 				return FReply::Handled();
 			})];
@@ -1945,6 +2151,22 @@ void FVoxelLandGraphToolkit::CreateMirror()
 			Node->HillSizeCm = 1.f / Record.Pins[2].FloatDefault;
 		}
 		Node->FunctionPath = Record.FunctionPath;
+		Node->SurfaceMaterial = TSoftObjectPtr<UVoxelLandSurfaceMaterial>(Record.SurfaceAsset);
+		if (Node->Kind == int32(EVoxelLandBuiltinNode::TerrainSignal))
+		{
+			const bool bHasOutput =
+				FVoxelLandMaterialGraphProgram::ReadGuid(Record.Configuration, Node->TerrainSignalOutputId);
+			if (!bHasOutput)
+			{
+				Node->TerrainSignalOutputId.Invalidate();
+			}
+		}
+		if (Node->Kind == int32(EVoxelLandBuiltinNode::WorldSignal) && !Record.Configuration.IsEmpty())
+		{
+			const FUTF8ToTCHAR Name(
+				reinterpret_cast<const ANSICHAR*>(Record.Configuration.GetData()), Record.Configuration.Num());
+			Node->WorldSignalName = FName(FString(Name.Length(), Name.Get()));
+		}
 		if (Node->Kind == int32(VoxelLandGraphFunctionCallId().D))
 		{
 			Node->ExternalPins = Record.Pins;
@@ -1982,7 +2204,10 @@ void FVoxelLandGraphToolkit::CreateMirror()
 	{
 		UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Asset);
 		UVoxelLandEditorNode* Output = NewObject<UVoxelLandEditorNode>(Graph, NAME_None, RF_Transactional);
-		Output->Kind = int32(Named ? EVoxelLandBuiltinNode::M4HeightOutput : EVoxelLandBuiltinNode::FloatOutput);
+		Output->Kind =
+			int32(Asset->GraphRole == EVoxelLandGraphRole::Material ? EVoxelLandBuiltinNode::SurfaceMaterialOutput
+				  : Named                                           ? EVoxelLandBuiltinNode::M4HeightOutput
+																	: EVoxelLandBuiltinNode::FloatOutput);
 		Output->OutputName = Named ? FString() : TEXT("Height");
 		Output->CreateNewGuid();
 		Graph->AddNode(Output, false, false);
@@ -2131,8 +2356,7 @@ void FVoxelLandGraphToolkit::PostUndo(bool bSuccess)
 					[this](const TWeakObjectPtr<UObject>& Item) { return Item.Get() == Asset; });
 			if (bM4UndoMaterialChange)
 			{
-				const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
-				ApplyPreviewMaterial(Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr);
+				RefreshTerrainMaterial(M4PreviewConfig->MaterialSetup, !bM4UndoSemanticChange);
 			}
 			if (bM4UndoSemanticChange || (bEditedAssetIsControl && PreviousRevision != Revision))
 			{
@@ -2245,11 +2469,36 @@ FGuid FVoxelLandGraphToolkit::GetTerrainPreviewOutput() const
 
 bool FVoxelLandGraphToolkit::StartAuthoredHeightPreview()
 {
-	if (!Asset || PreviewNodeId.IsValid() || PreviewNamedOutputId.IsValid())
+	if (!Asset
+		|| (Asset->GraphRole != EVoxelLandGraphRole::Material
+			&& (PreviewNodeId.IsValid() || PreviewNamedOutputId.IsValid())))
 	{
 		return false;
 	}
 	UVoxelLandWorldConfig* Selected = SelectedPreviewSettings.IsNull() ? nullptr : PreviewSettings.Get();
+	if (Asset->GraphRole == EVoxelLandGraphRole::Material)
+	{
+		if (!PreviewSettings || !PreviewSettings->Graph)
+		{
+			Status = TEXT("Select a World Config to preview this Material Graph.");
+			return true;
+		}
+		if (PreviewSettings->IsDirectDensity())
+		{
+			bM4Preview = false;
+			return false;
+		}
+		UVoxelLandWorldConfig* Preview = DuplicateObject<UVoxelLandWorldConfig>(PreviewSettings, GetTransientPackage());
+		Preview->MaterialGraph = Asset;
+		Preview->Seed = PreviewSeed;
+		Preview->HorizontalRadius = PreviewHorizontalRadius;
+		Preview->VerticalRadius = PreviewVerticalRadius;
+		M4PreviewConfig = Preview;
+		bM4Preview = true;
+		bM4Inspection = false;
+		StartM4Preview();
+		return true;
+	}
 	if (!FVoxelLandGraphOutputs::HasNamedOutputs(Asset->Nodes)
 		&& (!Selected || Selected->IsDirectDensity() || Asset->IsA<UVoxelLandM4ControlGraph>()))
 	{
@@ -2305,6 +2554,17 @@ bool FVoxelLandGraphToolkit::StartAuthoredHeightPreview()
 	return true;
 }
 
+void FVoxelLandGraphToolkit::SetMaterialPreviewSignals(
+	TSharedPtr<const FVoxelLandWorldSignalSnapshot, ESPMode::ThreadSafe> Signals)
+{
+	if (PreviewMaterialSignals != Signals)
+	{
+		PreviewMaterialSignals = MoveTemp(Signals);
+		CancelPreview();
+		RequestCompile();
+	}
+}
+
 void FVoxelLandGraphToolkit::RequestCompile()
 {
 	if (bStopped || bPIE || bReloadPaused)
@@ -2312,6 +2572,15 @@ void FVoxelLandGraphToolkit::RequestCompile()
 		return;
 	}
 	CompileDue = 0.0;
+	if (Asset && Asset->GraphRole == EVoxelLandGraphRole::Material)
+	{
+		RefreshTerrainSignalLabels();
+		if (!StartAuthoredHeightPreview())
+		{
+			StartPreview();
+		}
+		return;
+	}
 	if (Asset && Asset->IsA<UVoxelLandGraphFunction>())
 	{
 		CancelPreview();
@@ -2696,6 +2965,9 @@ void FVoxelLandGraphToolkit::CancelPreview()
 	PreviewFence.Reset();
 	++PreviewRevision;
 	bPreviewRequested = false;
+	PendingTerrainMaterial = nullptr;
+	PendingMaterialLayout.Invalidate();
+	PendingMaterialDiagnostic.Reset();
 	if (PreviewCancel)
 	{
 		PreviewCancel->Store(true);
@@ -2754,6 +3026,8 @@ void FVoxelLandGraphToolkit::ClearPreview()
 		}
 	}
 	PreviewComponents.Reset();
+	PublishedAppearance.Reset();
+	PublishedMaterialLayout.Invalidate();
 }
 
 void FVoxelLandGraphToolkit::SeedCommitted(const FText& Text, ETextCommit::Type)
@@ -2864,7 +3138,12 @@ void FVoxelLandGraphToolkit::PackageReloaded(EPackageReloadPhase Phase, FPackage
 	{
 		const UPackage* Package = Event->GetOldPackage();
 		const bool bGraphAffected = Asset && Asset->GetOutermost() == Package;
-		const UObject* Setup = PreviewSettings ? PreviewSettings->MaterialSetup.Get() : nullptr;
+		const UVoxelLandWorldConfig* Config =
+			bM4Preview && M4PreviewConfig ? M4PreviewConfig.Get() : PreviewSettings.Get();
+		const UObject* Setup = Config ? Config->MaterialSetup.Get() : nullptr;
+		const UObject* Palette =
+			Config ? FVoxelLandGraphToolkitOperations::GetPreviewPalette(Config->MaterialSetup) : nullptr;
+		const bool bPaletteAffected = Palette && Palette->GetOutermost() == Package;
 		const UObject* Selected = SelectedPreviewSettings.Get();
 		const bool bM4FunctionAffected =
 			M4FunctionDependencies.ContainsByPredicate([Package](const TWeakObjectPtr<UObject>& Dependency) {
@@ -2880,12 +3159,13 @@ void FVoxelLandGraphToolkit::PackageReloaded(EPackageReloadPhase Phase, FPackage
 					   || (M4PreviewConfig->Mountain.Graph
 						   && M4PreviewConfig->Mountain.Graph->GetOutermost() == Package)
 					   || (M4PreviewConfig->Peaks.Graph && M4PreviewConfig->Peaks.Graph->GetOutermost() == Package));
-		if (bGraphAffected || (Setup && Setup->GetOutermost() == Package)
+		if (bGraphAffected || bPaletteAffected || (Setup && Setup->GetOutermost() == Package)
 			|| (Selected && Selected->GetOutermost() == Package)
 			|| (PreviewMaterial && PreviewMaterial->GetOutermost() == Package) || bM4Affected)
 		{
 			bPackageReloadInProgress = true;
 			PauseForReload(bGraphAffected);
+			bResumePreviewAfterReload |= bPaletteAffected;
 		}
 	}
 	else if (Phase == EPackageReloadPhase::PrePackageFixup && Event && Asset
@@ -2944,11 +3224,16 @@ void FVoxelLandGraphToolkit::ObjectsReplaced(const TMap<UObject*, UObject*>& Rep
 		}
 		return;
 	}
-	const UObject* Setup = PreviewSettings ? PreviewSettings->MaterialSetup.Get() : nullptr;
-	if ((Setup && Replacements.Contains(const_cast<UObject*>(Setup))) || Replacements.Contains(PreviewMaterial)
+	const UVoxelLandWorldConfig* Config = bM4Preview && M4PreviewConfig ? M4PreviewConfig.Get() : PreviewSettings.Get();
+	UVoxelLandMaterialSetup* Setup = Config ? Config->MaterialSetup.Get() : nullptr;
+	UVoxelLandMaterialPalette* Palette =
+		Config ? FVoxelLandGraphToolkitOperations::GetPreviewPalette(Config->MaterialSetup) : nullptr;
+	const bool bPaletteAffected = Palette && Replacements.Contains(Palette);
+	if (bPaletteAffected || (Setup && Replacements.Contains(Setup)) || Replacements.Contains(PreviewMaterial)
 		|| (SelectedPreviewSettings.IsValid() && Replacements.Contains(SelectedPreviewSettings.Get())))
 	{
 		PauseForReload(false);
+		bResumePreviewAfterReload |= bPaletteAffected;
 	}
 }
 
@@ -2987,7 +3272,8 @@ void FVoxelLandGraphToolkit::M4ObjectTransacted(UObject* Object, const FTransact
 		}
 		return;
 	}
-	if (Object == M4PreviewConfig->MaterialSetup.Get())
+	if (Object == M4PreviewConfig->MaterialSetup.Get()
+		|| Object == FVoxelLandGraphToolkitOperations::GetPreviewPalette(M4PreviewConfig->MaterialSetup))
 	{
 		bM4UndoMaterialChange = true;
 		return;
@@ -3009,11 +3295,46 @@ void FVoxelLandGraphToolkit::M4ObjectTransacted(UObject* Object, const FTransact
 	}
 }
 
+void FVoxelLandGraphToolkit::RefreshTerrainSignalLabels()
+{
+	if (!Graph || !Asset || Asset->GraphRole != EVoxelLandGraphRole::Material)
+	{
+		return;
+	}
+	const UVoxelLandTerrainGraph* Terrain = PreviewSettings ? PreviewSettings->Graph.Get() : nullptr;
+	for (UEdGraphNode* Entry : Graph->Nodes)
+	{
+		UVoxelLandEditorNode* Node = Cast<UVoxelLandEditorNode>(Entry);
+		if (!Node || Node->Kind != int32(EVoxelLandBuiltinNode::TerrainSignal))
+		{
+			continue;
+		}
+		const FVoxelLandGraphNodeRecord* Output =
+			Terrain ? Terrain->Nodes.FindByPredicate([Node](const FVoxelLandGraphNodeRecord& Candidate) {
+				return Candidate.Id == Node->TerrainSignalOutputId;
+			})
+					: nullptr;
+		Node->TerrainSignalLabel = Output ? FVoxelLandGraphOutputs::GetName(*Output) : FString();
+	}
+}
+
 void FVoxelLandGraphToolkit::M4ControlGraphSourceChanged(UVoxelLandTerrainGraph* Changed)
 {
 	// The originating toolkit already schedules compilation/preview through
 	// its own mirror. Do not create a reentrant notification cycle.
-	if (bStopped || bPIE || bReloadPaused || !bM4Preview || !M4PreviewConfig || !Changed || Changed == Asset)
+	if (bStopped || bPIE || bReloadPaused || !Changed || Changed == Asset)
+	{
+		return;
+	}
+	if (PreviewSettings
+		&& (Changed == PreviewSettings->MaterialGraph.Get()
+			|| (Asset && Asset->GraphRole == EVoxelLandGraphRole::Material && Changed == PreviewSettings->Graph)))
+	{
+		CancelPreview();
+		CompileDue = FPlatformTime::Seconds() + 0.2;
+		return;
+	}
+	if (!bM4Preview || !M4PreviewConfig)
 	{
 		return;
 	}
@@ -3042,10 +3363,11 @@ void FVoxelLandGraphToolkit::MaterialSetupPropertyChanged(UObject* Object, FProp
 	{
 		if ((Object == M4PreviewConfig
 				&& Event.GetPropertyName() == GET_MEMBER_NAME_CHECKED(UVoxelLandWorldConfig, MaterialSetup))
-			|| (Object && Object == M4PreviewConfig->MaterialSetup.Get()))
+			|| (Object
+				&& (Object == M4PreviewConfig->MaterialSetup.Get()
+					|| Object == FVoxelLandGraphToolkitOperations::GetPreviewPalette(M4PreviewConfig->MaterialSetup))))
 		{
-			const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
-			ApplyPreviewMaterial(Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr);
+			RefreshTerrainMaterial(M4PreviewConfig->MaterialSetup, true);
 			return;
 		}
 		const bool bM4FunctionAffected =
@@ -3059,7 +3381,9 @@ void FVoxelLandGraphToolkit::MaterialSetupPropertyChanged(UObject* Object, FProp
 			return;
 		}
 	}
-	if (!bStopped && !GIsTransacting && PreviewSettings && PreviewSettings->MaterialSetup.Get() == Object)
+	if (!bStopped && !GIsTransacting && PreviewSettings && Object
+		&& (Object == PreviewSettings->MaterialSetup.Get()
+			|| Object == FVoxelLandGraphToolkitOperations::GetPreviewPalette(PreviewSettings->MaterialSetup)))
 	{
 		SynchronizePreviewSettings(true);
 	}
@@ -3083,6 +3407,11 @@ void FVoxelLandGraphToolkit::ApplyPreviewMaterial(UMaterialInterface* Material)
 		PreviewMaterial = Material;
 		MaterialDiagnostic.Reset();
 	}
+	if (PreviewWork && !PreviewWork->Appearance && !PreviewWork->bNoise2D)
+	{
+		PendingTerrainMaterial = PreviewMaterial;
+		PendingMaterialDiagnostic = MaterialDiagnostic;
+	}
 	for (UVoxelLandChunkComponent* Component : PreviewComponents)
 	{
 		if (Component)
@@ -3092,14 +3421,116 @@ void FVoxelLandGraphToolkit::ApplyPreviewMaterial(UMaterialInterface* Material)
 	}
 }
 
-void FVoxelLandGraphToolkit::ApplyMaterialSetup()
+void FVoxelLandGraphToolkit::ApplyMaterialSetup(bool bRestartPreview)
 {
-	const UVoxelLandMaterialSetup* Setup = PreviewSettings ? PreviewSettings->MaterialSetup.LoadSynchronous() : nullptr;
-	ApplyPreviewMaterial(Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr);
+	bHasExplicitPreviewMaterial = false;
+	RefreshTerrainMaterial(
+		PreviewSettings ? PreviewSettings->MaterialSetup : TSoftObjectPtr<UVoxelLandMaterialSetup>(), bRestartPreview);
+}
+
+void FVoxelLandGraphToolkit::RefreshTerrainMaterial(
+	const TSoftObjectPtr<UVoxelLandMaterialSetup>& SetupPath, bool bRestartPreview)
+{
+	if (PreviewSettings && !PreviewSettings->MaterialGraph.IsNull())
+	{
+		if (bRestartPreview)
+		{
+			RequestCompile();
+		}
+		return;
+	}
+	const TSoftObjectPtr<UVoxelLandMaterialSetup> Path = SetupPath;
+	const uint64 PreviewTicket = PreviewRevision;
+	const uint64 GraphRevision = Revision;
+	const TStrongObjectPtr<UVoxelLandMaterialSetup> Setup(Path.LoadSynchronous());
+	const bool bHasPalette = Setup && !Setup->Palette.IsNull();
+	if (!bHasPalette && !PublishedAppearance && !(PreviewWork && PreviewWork->Appearance))
+	{
+		const TSoftObjectPtr<UMaterialInterface> LegacyPath =
+			Setup && Setup->FormatVersion == 1 ? Setup->Material : TSoftObjectPtr<UMaterialInterface>();
+		UMaterialInterface* Legacy = LegacyPath.LoadSynchronous();
+		if (!bStopped && !bReloadPaused && PreviewRevision == PreviewTicket && Revision == GraphRevision)
+		{
+			ApplyPreviewMaterial(Legacy);
+		}
+		return;
+	}
+	if (!bRestartPreview || bNoisePreview || bStopped || bPIE || bReloadPaused || PreviewRevision != PreviewTicket
+		|| Revision != GraphRevision)
+	{
+		return;
+	}
+	const FVoxelLandTerrainPresentation Presentation =
+		FVoxelLandTerrainPresentationResolver::Resolve(GetTransientPackage(), Path);
+	if (bStopped || bPIE || bReloadPaused || PreviewRevision != PreviewTicket || Revision != GraphRevision)
+	{
+		return;
+	}
+	if (Presentation.bHasConfiguredPalette && !Presentation.Appearance)
+	{
+		CancelPreview();
+		MaterialDiagnostic = Presentation.Diagnostic;
+		Status = TEXT("Terrain palette unavailable. The previous preview is retained.");
+		return;
+	}
+	if (Presentation.Appearance && PublishedAppearance && Presentation.LayoutIdentity == PublishedMaterialLayout
+		&& FVoxelLandGraphToolkitOperations::IsSameMaterialAppearance(*Presentation.Appearance, *PublishedAppearance)
+		&& (!PreviewWork
+			|| (PreviewWork->Appearance && Presentation.LayoutIdentity == PendingMaterialLayout
+				&& FVoxelLandGraphToolkitOperations::IsSameMaterialAppearance(
+					*Presentation.Appearance, *PreviewWork->Appearance))))
+	{
+		ApplyPreviewMaterial(Presentation.Material.Get());
+		SelectedPreviewMaterial.Reset();
+		MaterialDiagnostic = Presentation.Diagnostic;
+		if (PreviewWork)
+		{
+			PendingTerrainMaterial = Presentation.Material.Get();
+			PendingMaterialDiagnostic = Presentation.Diagnostic;
+		}
+		return;
+	}
+	StartPreview();
+}
+
+bool FVoxelLandGraphToolkit::CaptureTerrainMaterial(const UVoxelLandWorldConfig& Config, FVoxelLandPreviewWork& Work)
+{
+	if (!Work.bM4 && bHasExplicitPreviewMaterial)
+	{
+		PendingTerrainMaterial = PreviewMaterial;
+		PendingMaterialDiagnostic = MaterialDiagnostic;
+		return true;
+	}
+	const FVoxelLandTerrainPresentation Presentation =
+		FVoxelLandTerrainPresentationResolver::Resolve(GetTransientPackage(), Config, PreviewMaterialSignals);
+	if (bStopped || bPIE || bReloadPaused || Work.PreviewRevision != PreviewRevision || Work.SourceRevision != Revision)
+	{
+		return false;
+	}
+	if (Presentation.bHasConfiguredPalette && !Presentation.Appearance && !PreviewComponents.IsEmpty())
+	{
+		MaterialDiagnostic = Presentation.Diagnostic;
+		Status = TEXT("Terrain palette unavailable. The previous preview is retained.");
+		return false;
+	}
+	Work.Appearance = Presentation.Appearance;
+	if (Asset && Asset->GraphRole == EVoxelLandGraphRole::Material)
+	{
+		Work.MaterialDebugNode = PreviewNodeId;
+	}
+	PendingTerrainMaterial = Presentation.Material.Get();
+	PendingMaterialLayout = Presentation.LayoutIdentity;
+	PendingMaterialDiagnostic = Presentation.Diagnostic;
+	return true;
 }
 
 void FVoxelLandGraphToolkit::MaterialChanged(const FAssetData& Material)
 {
+	bHasExplicitPreviewMaterial = true;
+	if (PreviewWork && PreviewWork->Appearance)
+	{
+		CancelPreview();
+	}
 	ApplyPreviewMaterial(Cast<UMaterialInterface>(Material.GetAsset()));
 }
 
@@ -3157,7 +3588,7 @@ void FVoxelLandGraphToolkit::SettingsChanged(const FAssetData& Settings)
 	SynchronizePreviewSettings(true);
 	// Picking settings is an explicit material selection even if its setup path
 	// matches the prior one (the user may have selected a direct material).
-	ApplyMaterialSetup();
+	ApplyMaterialSetup(false);
 }
 
 void FVoxelLandGraphToolkit::PreviewPropertiesChanged(const FPropertyChangedEvent&)
@@ -3173,6 +3604,7 @@ void FVoxelLandGraphToolkit::SynchronizePreviewSettings(bool bApplyChanges)
 	}
 	FCanonicalWriter Writer;
 	Writer.String(GetPathNameSafe(PreviewSettings->Graph));
+	Writer.String(PreviewSettings->MaterialGraph.ToSoftObjectPath().ToString());
 	Writer.U32(uint32(PreviewSettings->FormatVersion));
 	Writer.U32(uint32(uint64(PreviewSettings->Seed)));
 	Writer.U32(uint32(uint64(PreviewSettings->Seed) >> 32));
@@ -3224,6 +3656,18 @@ void FVoxelLandGraphToolkit::SynchronizePreviewSettings(bool bApplyChanges)
 	{
 		MaterialWriter.U32(uint32(Setup->FormatVersion));
 		MaterialWriter.String(Setup->Material.ToSoftObjectPath().ToString());
+		MaterialWriter.String(Setup->Palette.ToSoftObjectPath().ToString());
+		for (const FVoxelLandMaterialRule& Rule : Setup->Rules)
+		{
+			MaterialWriter.String(Rule.SurfaceId.ToString());
+			MaterialWriter.U8(uint8(Rule.Input));
+			MaterialWriter.String(FString::Printf(TEXT("%.17g/%.17g"), Rule.Threshold, Rule.BlendWidth));
+		}
+		if (const UVoxelLandMaterialPalette* Palette = Setup->Palette.Get())
+		{
+			MaterialWriter.String(Palette->LayoutIdentity.ToString());
+			MaterialWriter.String(Palette->ShadingIdentity.ToString());
+		}
 	}
 	const bool bDensityChanged = bHasPreviewSettingsSnapshot && PreviewDensitySnapshot != Writer.Bytes;
 	const bool bMaterialChanged = bHasPreviewSettingsSnapshot && PreviewMaterialSnapshot != MaterialWriter.Bytes;
@@ -3265,7 +3709,9 @@ FReply FVoxelLandGraphToolkit::FramePreviewTerrain()
 bool FVoxelLandGraphToolkit::BuildPreviewProfile(
 	const FVoxelLandSerializedProgram& Payload, FVoxelLandZoneProfile& Profile, FString& Error) const
 {
-	if (!PreviewSettings || PreviewSettings->Graph != Asset || !PreviewSettings->ValidateDirectDensitySettings(Error))
+	if (!PreviewSettings
+		|| (PreviewSettings->Graph != Asset && (!Asset || Asset->GraphRole != EVoxelLandGraphRole::Material))
+		|| !PreviewSettings->ValidateDirectDensitySettings(Error))
 	{
 		Error = FString::Printf(TEXT("Settings must reference this graph and be valid. %s"), *Error);
 		return false;
@@ -3502,6 +3948,10 @@ void FVoxelLandGraphToolkit::StartM4Preview()
 	Work->M4Peaks = M4PreviewConfig->Peaks.Graph;
 	Work->PreviewRevision = PreviewRevision;
 	Work->SourceRevision = Revision;
+	if (!CaptureTerrainMaterial(*M4PreviewConfig, *Work))
+	{
+		return;
+	}
 	Work->VoxelSize = float(ExecutionSnapshot->VoxelSizeCm);
 	Work->ChunkCount = (2 * Horizontal + 1) * (2 * Horizontal + 1) * 2 * Vertical;
 #if WITH_DEV_AUTOMATION_TESTS
@@ -3557,7 +4007,7 @@ void FVoxelLandGraphToolkit::StartM4Preview()
 					Work->ChunkCount = 9 * (Work->M4MaxChunkZ - Work->M4MinChunkZ + 1);
 					Work->bSuccess = FVoxelLandGraphToolkitOperations::FVoxelLandPreviewJob::RunPreparedRange(Generator,
 						1, Work->M4MinChunkZ, Work->M4MaxChunkZ, Cancel, Work->Meshes, Work->Error,
-						VoxelLandM4Inspection::MaxMeshBytes);
+						VoxelLandM4Inspection::MaxMeshBytes, FIntPoint::ZeroValue, Work->Appearance.Get());
 					if (Work->bSuccess && Work->Meshes.IsEmpty())
 					{
 						Work->bSuccess = false;
@@ -3582,9 +4032,10 @@ void FVoxelLandGraphToolkit::StartM4Preview()
 				}
 				Work->bSuccess = FVoxelLandGraphToolkitOperations::FVoxelLandPreviewJob::RunPreparedRange(Generator,
 					Horizontal, CenterZ - Vertical, CenterZ + Vertical - 1, Cancel, Work->Meshes, Work->Error,
-					MAX_uint64, CenterXY);
+					MAX_uint64, CenterXY, Work->Appearance.Get());
 			}
 		}
+		Work->BuildMaterialProbe(IsCancelled);
 		Work->GenerationMs = (FPlatformTime::Seconds() - Started) * 1000.0;
 		Work->Done.Store(true);
 	}));
@@ -3623,9 +4074,17 @@ void FVoxelLandGraphToolkit::StartPreview()
 	FString Error;
 	FVoxelLandGraphSnapshot Snapshot;
 	bool bValidDefaults = true;
-	const bool bSnapshotValid = PreviewNodeId.IsValid()
+	const bool bMaterialGraph = Asset && Asset->GraphRole == EVoxelLandGraphRole::Material;
+	UVoxelLandTerrainGraph* GeometryGraph =
+		bMaterialGraph && PreviewSettings ? PreviewSettings->Graph.Get() : Asset.Get();
+	if (!GeometryGraph)
+	{
+		Status = TEXT("Select a World Config to preview this Material Graph.");
+		return;
+	}
+	const bool bSnapshotValid = PreviewNodeId.IsValid() && !bMaterialGraph
 								  ? CaptureMirrorWithDependencies(Snapshot, bValidDefaults, Error) && bValidDefaults
-								  : Asset->CaptureSnapshot(Snapshot, Error);
+								  : GeometryGraph->CaptureSnapshot(Snapshot, Error);
 	if (!bSnapshotValid)
 	{
 		Status = FString::Printf(TEXT("Stale preview: source unavailable or invalid. %s"), *Error);
@@ -3635,7 +4094,23 @@ void FVoxelLandGraphToolkit::StartPreview()
 		Snapshot, PreviewNamedOutputId.IsValid() ? PreviewNamedOutputId : PreviewNodeId, PreviewPinId);
 	const uint64 SourceHash = FVoxelLandProgramCodec::SourceFingerprint(Snapshot);
 	FVoxelLandSerializedProgram Payload;
-	if (PreviewNodeId.IsValid() || PreviewNamedOutputId.IsValid() || GetTerrainPreviewOutput().IsValid())
+	if (bMaterialGraph)
+	{
+		if (!FVoxelLandGraphOutputs::Project(Snapshot, PreviewSettings->TerrainOutputId, false, Error))
+		{
+			Status = Error;
+			return;
+		}
+		FVoxelLandProgramDraft Draft;
+		TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
+		if (!FVoxelLandGraphCompiler::Compile(Snapshot, Draft, Error) || FVoxelLandProgram::Validate(Draft, Program)
+			|| !FVoxelLandProgramCodec::Pack(Snapshot, *Program, Payload, Error))
+		{
+			Status = Error.IsEmpty() ? TEXT("Material preview could not compile the terrain geometry.") : Error;
+			return;
+		}
+	}
+	else if (PreviewNodeId.IsValid() || PreviewNamedOutputId.IsValid() || GetTerrainPreviewOutput().IsValid())
 	{
 		if (!NodePreviewPayload || !NodePreviewSnapshot || NodePreviewSourceHash != SourceHash)
 		{
@@ -3666,7 +4141,7 @@ void FVoxelLandGraphToolkit::StartPreview()
 	PreviewCancel = Cancel;
 	const int32 HorizontalRadius = PreviewHorizontalRadius;
 	const int32 VerticalRadius = PreviewVerticalRadius;
-	const bool bMakeNoise2D = bNoisePreview;
+	const bool bMakeNoise2D = bNoisePreview && !bMaterialGraph;
 	TOptional<FVoxelLandDensityBounds> Bounds;
 	if (!SelectedPreviewSettings.IsNull() && PreviewSettings->IsDirectDensity() && !PreviewSettings->IsInfinite())
 	{
@@ -3682,6 +4157,10 @@ void FVoxelLandGraphToolkit::StartPreview()
 	Work->SourceRevision = Revision;
 	Work->bNoise2D = bMakeNoise2D;
 	Work->SliceType = SliceType;
+	if (!bMakeNoise2D && !CaptureTerrainMaterial(*PreviewSettings, *Work))
+	{
+		return;
+	}
 #if WITH_DEV_AUTOMATION_TESTS
 	Work->SeedForTests = Seed;
 #endif
@@ -3710,14 +4189,16 @@ void FVoxelLandGraphToolkit::StartPreview()
 			}
 			else
 			{
-				Work->bSuccess = FVoxelLandGraphToolkitOperations::FVoxelLandPreviewJob::Run(Snapshot, Payload, Seed,
-					Profile, HorizontalRadius, VerticalRadius, Bounds, Cancel, Work->Meshes, Work->Error
+				Work->bSuccess = FVoxelLandGraphToolkitOperations::FVoxelLandPreviewJob::Run(
+					Snapshot, Payload, Seed, Profile, HorizontalRadius, VerticalRadius, Bounds, Work->Appearance.Get(),
+					Cancel, Work->Meshes, Work->Error
 #if WITH_DEV_AUTOMATION_TESTS
 					,
 					Barrier
 #endif
 				);
 			}
+			Work->BuildMaterialProbe([&Cancel] { return Cancel->Load(); });
 			Work->GenerationMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
 			Work->Done.Store(true);
 		}));
@@ -4010,7 +4491,12 @@ bool FVoxelLandGraphToolkit::PublishPreview(const FVoxelLandPreviewWork& Finishe
 	{
 		UVoxelLandChunkComponent* Component =
 			NewObject<UVoxelLandChunkComponent>(GetTransientPackage(), NAME_None, RF_Transient);
-		Component->SetMaterial(0, PreviewMaterial);
+		Component->SetMaterial(0, PendingTerrainMaterial);
+		if (Finished.Appearance)
+		{
+			FVoxelLandTerrainMaterial::SetLogicalOrigin(
+				*Component, VoxelLandMeshCoordinates::RenderOrigin(Entry.Key, Finished.VoxelSize));
+		}
 		if (!Component->SetMesh(Entry.Value))
 		{
 			Status = TEXT("Error; previous preview is stale: a preview mesh was rejected.");
@@ -4021,6 +4507,14 @@ bool FVoxelLandGraphToolkit::PublishPreview(const FVoxelLandPreviewWork& Finishe
 	const bool bFrameFirstTerrain = Finished.M4Snapshot && Finished.M4Snapshot->AuthoredHeightOutputId.IsValid()
 								 && PreviewComponents.IsEmpty() && !Staged.IsEmpty();
 	ClearPreview();
+	PreviewMaterial = PendingTerrainMaterial;
+	PublishedAppearance = Finished.Appearance;
+	PublishedMaterialLayout = PendingMaterialLayout;
+	MaterialDiagnostic = PendingMaterialDiagnostic;
+	if (PublishedAppearance)
+	{
+		SelectedPreviewMaterial.Reset();
+	}
 	bShowingScalarPreview = false;
 	const bool bGPURequested =
 		FVoxelLandGraphToolkitOperations::CVarVoxelLandPreviewGPUUploadTiming.GetValueOnGameThread() != 0;
@@ -4222,42 +4716,37 @@ void FVoxelLandGraphToolkit::ProcessCompileWork()
 	}
 }
 
+bool FVoxelLandGraphToolkit::IsPreviewWorkCurrent(const FVoxelLandPreviewWork& Work) const
+{
+	return !bStopped && !bPIE && !bReloadPaused && !bPreviewRequested && Work.PreviewRevision == PreviewRevision
+		&& Work.SourceRevision == Revision;
+}
+
 void FVoxelLandGraphToolkit::ProcessPreviewWork()
 {
 	if (!PreviewWork || !PreviewWork->Done.Load())
 	{
 		return;
 	}
-	const TSharedPtr<FVoxelLandPreviewWork, ESPMode::ThreadSafe> Finished = MoveTemp(PreviewWork);
-	if (!bPIE && Finished->PreviewRevision == PreviewRevision && Finished->SourceRevision == Revision
-		&& !bPreviewRequested)
+	const TSharedPtr<FVoxelLandPreviewWork, ESPMode::ThreadSafe> Finished = PreviewWork;
+	const bool bWasCurrent = IsPreviewWorkCurrent(*Finished);
+	const bool bHeightSourceIsCurrent =
+		!bWasCurrent || !Finished->bSuccess || !Finished->bM4 || IsM4PreviewCurrent(*Finished);
+	if (PreviewWork != Finished)
+	{
+		return;
+	}
+	PreviewWork.Reset();
+	if (bWasCurrent && IsPreviewWorkCurrent(*Finished))
 	{
 		PreviewCancel.Reset();
 		if (!Finished->bSuccess)
 		{
 			Status = FString::Printf(TEXT("Error; previous preview is stale: %s"), *Finished->Error);
 		}
-		else if (Finished->bM4 && !IsM4PreviewCurrent(*Finished))
+		else if (!bHeightSourceIsCurrent)
 		{
 			Status = TEXT("Stale M4 preview: configuration or control graph changed during generation.");
-		}
-		else if (Finished->bM4)
-		{
-			// Material is presentation only. Resolve the current value after generation,
-			// then recheck identity because synchronous loading can re-enter editor code.
-			const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
-			UMaterialInterface* Material =
-				Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr;
-			if (bStopped || bPIE || bReloadPaused || Finished->PreviewRevision != PreviewRevision
-				|| Finished->SourceRevision != Revision || !IsM4PreviewCurrent(*Finished))
-			{
-				Status = TEXT("Stale M4 preview: source changed while loading the material.");
-			}
-			else
-			{
-				ApplyPreviewMaterial(Material);
-				PublishPreview(*Finished);
-			}
 		}
 		else if (Finished->bNoise2D)
 		{
@@ -4267,6 +4756,9 @@ void FVoxelLandGraphToolkit::ProcessPreviewWork()
 		{
 			PublishPreview(*Finished);
 		}
+		PendingTerrainMaterial = nullptr;
+		PendingMaterialDiagnostic.Reset();
+		PendingMaterialLayout.Invalidate();
 	}
 	if (bPreviewRequested && !bPIE)
 	{

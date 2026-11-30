@@ -3,6 +3,9 @@
 #include "GameFramework/Actor.h"
 #include "Async/Future.h"
 #include "Data/Field/Chunks/VoxelLandChunkData.h"
+#include "Data/Navigation/VoxelLandNavigationDemandStats.h"
+#include "Data/Navigation/VoxelLandNavigationTileRequest.h"
+#include "Data/Navigation/VoxelLandNavigationTileResult.h"
 #include "Data/World/Initialization/VoxelLandWorldDescriptor.h"
 #include "Data/Collision/Chaos/VoxelLandChaosCollisionSettings.h"
 #include "Data/Collision/Chaos/VoxelLandChaosCollisionOverride.h"
@@ -12,6 +15,8 @@
 #include "VoxelLandWorld.generated.h"
 
 class FVoxelLandGenerator;
+class FVoxelLandNavigationRuntime;
+struct FVoxelLandNavigationTileGeometry;
 class FVoxelLandChaosWorld;
 struct FVoxelLandChaosStats;
 struct FVoxelLandChaosTileInfo;
@@ -163,6 +168,14 @@ public:
 	[[nodiscard]] bool CollectCollisionBubbleKeys(
 		const FIntVector& LogicalCenter, TArray<FVoxelLandChunkKey>& Out) const;
 	[[nodiscard]] bool GetFieldStreamingStats(FVoxelLandFieldStreamingStats& Out) const;
+
+	// Game-thread replacement of one navigation consumer's demand. Output keys follow request order.
+	[[nodiscard]] FVoxelLandNavigationTileResult UpdateNavigationDemand(const FGuid& ConsumerId,
+		TConstArrayView<FVoxelLandNavigationTileRequest> Requests, TArray<uint64>& OutContentKeys);
+	void ReleaseNavigationDemand(const FGuid& ConsumerId);
+	[[nodiscard]] FVoxelLandNavigationTileResult GetNavigationTile(
+		uint64 ContentKey, TSharedPtr<const FVoxelLandNavigationTileGeometry, ESPMode::ThreadSafe>& Out) const;
+	[[nodiscard]] FVoxelLandNavigationDemandStats GetNavigationStats() const;
 	// Shared completed-field consumers use the same logical grid and admission rules.
 	[[nodiscard]] bool GetTerrainPlacementGrid(double& OutChunkSizeCm, uint64& OutEpoch) const;
 	[[nodiscard]] bool CollectTerrainPlacementKeys(const FBox& LocalBounds, TArray<FVoxelLandChunkKey>& Out) const;
@@ -311,6 +324,10 @@ private:
 	void DiscardM7Staging();
 	void RetireChunk(const FVoxelLandChunkKey& Key);
 	bool CanRequestChunk(const FVoxelLandChunkKey& Key, bool bLogRejection = false) const;
+	static constexpr int32 MaxCollisionKeysPerConsumer = 64;
+	bool UpdateCollisionDemandInternal(
+		const FGuid& ConsumerId, TConstArrayView<FVoxelLandChunkKey> Keys, bool bAllowEviction);
+	friend class FVoxelLandNavigationRuntime;
 	bool CollectCollisionDemandKeys(const FBox& LocalBounds, TArray<FVoxelLandChunkKey>& Out) const;
 	bool CollectLogicalCollisionDemandKeys(const FBox& LogicalBounds, TArray<FVoxelLandChunkKey>& Out) const;
 	EVoxelLandCollisionFootprintReadiness CaptureCollisionViewInternal(
@@ -368,6 +385,7 @@ private:
 #endif
 	FVoxelLandChaosCollisionSettings ChaosCollisionSettings;
 	TUniquePtr<FVoxelLandChaosWorld> ChaosCollision;
+	TUniquePtr<FVoxelLandNavigationRuntime> Navigation;
 	TUniquePtr<FVoxelLandWorldState> State;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<AVoxelLandRegion>> Regions;

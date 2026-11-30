@@ -1,4 +1,6 @@
 #include "World/VoxelLandWorld.h"
+
+#include "Navigation/VoxelLandNavigationRuntime.h"
 #include "World/VoxelLandWorldCoordinates.h"
 #include "Collision/Chaos/VoxelLandChaosWorld.h"
 #include "Streaming/Clipmap/VoxelLandClipmapRenderWork.h"
@@ -585,6 +587,11 @@ void AVoxelLandWorld::ShutdownInternal(bool bDestroyRegionActors)
 	M7PublishedLeafCount = 0;
 	M7FallbackRefinements = 0;
 	++ConfigurationEpoch;
+	if (Navigation)
+	{
+		Navigation->Shutdown(*this);
+		Navigation.Reset();
+	}
 	ActiveDescriptorRecipe = nullptr;
 	MaterialWorldConfig = nullptr;
 	ActiveMaterialLayout.Invalidate();
@@ -1467,6 +1474,10 @@ void AVoxelLandWorld::Tick(float DeltaSeconds)
 		RetireChunk(Key);
 	}
 	PumpCompletions();
+	if (Navigation && State)
+	{
+		Navigation->Advance(*this);
+	}
 	if (ChaosCollision)
 	{
 		AdvanceChaosCollision();

@@ -131,6 +131,9 @@ public:
 	// Thread-safe demand gate. LOD0 checks its complete admitted footprint.
 	// Coarse demand checks the baseline hull; the worker validates exact M6 tiles.
 	FVoxelLandError ValidateM4ChunkDemand(const FVoxelLandChunkKey& Key) const;
+	// Conservative finite Height chunk box for complete LOD 0 baseline dependencies.
+	// Call ValidateM4ChunkDemand for each key to check exact region and work limits.
+	[[nodiscard]] bool GetCompletedHeightChunkBounds(FVoxelLandDensityBounds& Out) const;
 	FVoxelLandError GenerateChunk(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
 		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk) const;
 	FVoxelLandError GenerateChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,

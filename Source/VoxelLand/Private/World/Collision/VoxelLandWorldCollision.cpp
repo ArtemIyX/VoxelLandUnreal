@@ -12,7 +12,6 @@
 namespace VoxelLandWorldCollision
 {
 constexpr int32 MaxConsumers = 16;
-constexpr int32 MaxKeysPerConsumer = 64;
 constexpr int32 MaxLeasedKeys = 512;
 
 bool ContainsKey(const TSet<FVoxelLandChunkKey>* Keys, const FVoxelLandChunkKey& Key)
@@ -63,10 +62,16 @@ bool AVoxelLandWorld::CanRequestChunk(const FVoxelLandChunkKey& Key, bool bLogRe
 
 bool AVoxelLandWorld::UpdateCollisionDemand(const FGuid& ConsumerId, TConstArrayView<FVoxelLandChunkKey> Keys)
 {
+	return UpdateCollisionDemandInternal(ConsumerId, Keys, true);
+}
+
+bool AVoxelLandWorld::UpdateCollisionDemandInternal(
+	const FGuid& ConsumerId, TConstArrayView<FVoxelLandChunkKey> Keys, bool bAllowEviction)
+{
 	using namespace VoxelLandWorldCollision;
 	check(IsInGameThread());
 	TRACE_CPUPROFILER_EVENT_SCOPE(VoxelLand_UpdateCollisionDemand);
-	if (!State || !ConsumerId.IsValid() || Keys.Num() > MaxKeysPerConsumer)
+	if (!State || !ConsumerId.IsValid() || Keys.Num() > MaxCollisionKeysPerConsumer)
 	{
 		return false;
 	}
@@ -103,6 +108,10 @@ bool AVoxelLandWorld::UpdateCollisionDemand(const FGuid& ConsumerId, TConstArray
 
 	const int32 Limit = FMath::Clamp(MaxResidentChunks, 1, FVoxelLandWorldState::MaxRecords);
 	const int32 EvictionCount = FMath::Max(0, State->Records.Num() + AddedRecords - Limit);
+	if (EvictionCount != 0 && !bAllowEviction)
+	{
+		return false;
+	}
 	TArray<FVoxelLandChunkKey> Evictions;
 	int32 LeasedKeys = AddedRecords;
 	for (const TPair<FVoxelLandChunkKey, VoxelLandWorldPrivate::FRecord>& Entry : State->Records)
@@ -246,7 +255,7 @@ bool AVoxelLandWorld::CollectLogicalCollisionDemandKeys(
 	for (int32 Axis = 0; Axis < 3; ++Axis)
 	{
 		const int64 Span = int64(LastKey->Coordinate[Axis]) - FirstKey->Coordinate[Axis] + 1;
-		if (Span <= 0 || Span > MaxKeysPerConsumer / Count)
+		if (Span <= 0 || Span > MaxCollisionKeysPerConsumer / Count)
 		{
 			return false;
 		}

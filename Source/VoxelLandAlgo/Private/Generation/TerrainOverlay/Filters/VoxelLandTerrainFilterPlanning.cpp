@@ -1,6 +1,10 @@
 #include "Generation/Field/VoxelLandGenerator.h"
 
+#include "Data/Caves/Field/VoxelLandCaveChunkFootprintRecord.h"
 #include "Data/Program/Serialization/VoxelLandCanonicalWriter.h"
+#include "Generation/Caves/Field/VoxelLandCaveChunkFootprint.h"
+#include "Generation/Caves/Infrastructure/VoxelLandCaveCheckedMath.h"
+#include "Generation/Terrain/Heightfield/VoxelLandHeightGrid.h"
 #include "VoxelLandTerrainFilterPlan.h"
 #include "Generation/TerrainOverlay/Configuration/VoxelLandTerrainOverlayValidation.h"
 #include "../Redistance/VoxelLandTerrainRedistance.h"
@@ -200,6 +204,69 @@ FVoxelLandError FVoxelLandGenerator::InitializeM6Redistance(
 	M6RedistanceIdentity = MoveTemp(Writer.Bytes);
 	M6RedistanceBand = Settings.BandVoxels;
 	return {};
+}
+
+bool FVoxelLandGenerator::GetCompletedHeightChunkBounds(FVoxelLandDensityBounds& Out) const
+{
+	if (!M4HeightGrid)
+	{
+		return false;
+	}
+	int32 FilterHalo = FVoxelLandM6Redistance::HaloForBand(M6RedistanceBand);
+	for (const FVoxelLandM6FilterStage& Stage : M6Filters)
+	{
+		if (Stage.Strength != 0)
+		{
+			FilterHalo += FVoxelLandM6FilterPlan::FilterRadius(Stage);
+		}
+	}
+
+	const int64 SizeCm = static_cast<int64>(Profile.VoxelSizeCm);
+	FVoxelLandM5ChunkFootprint Base;
+	if (!VoxelLand::M5::ChunkFootprint::TryBuildExpanded(
+			FVoxelLandChunkKey(), SizeCm, GetM6CompatibilityHalo() != 0, bM4NormalizeSlope, FilterHalo, 0, Base))
+	{
+		return false;
+	}
+	const int64 WidthCm = int64(FVoxelLandChunkData::Cells) * SizeCm;
+	constexpr int64 MaxHeightFieldZCm = 2000000;
+	constexpr int64 MaxExactNativeXYCm = 16777216;
+	FInt64Vector GridMin(0, 0, -MaxHeightFieldZCm);
+	FInt64Vector GridMax(0, 0, MaxHeightFieldZCm);
+	M4HeightGrid->GetBoundsCm(GridMin.X, GridMin.Y, GridMax.X, GridMax.Y);
+	if (!bM4FixedLatticeShaping
+		&& ((M4Overhang.Displacement.bEnabled && M4Overhang.Displacement.AmplitudeQ8 != 0)
+			|| (M4HeightDetail.bEnabled && M4HeightDetail.AmplitudeQ8 != 0)))
+	{
+		GridMin.X = FMath::Max(GridMin.X, -MaxExactNativeXYCm);
+		GridMin.Y = FMath::Max(GridMin.Y, -MaxExactNativeXYCm);
+		GridMax.X = FMath::Min(GridMax.X, MaxExactNativeXYCm);
+		GridMax.Y = FMath::Min(GridMax.Y, MaxExactNativeXYCm);
+	}
+
+	const int64 FootprintMin[] = {Base.HeightInputMin.X, Base.HeightInputMin.Y, Base.DensityInputMin.Z};
+	const int64 FootprintMax[] = {Base.HeightInputMax.X, Base.HeightInputMax.Y, Base.DensityInputMax.Z};
+	FVoxelLandDensityBounds Bounds;
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		int64 StartCm = 0;
+		int64 EndCm = 0;
+		if (!VoxelLand::M5::CheckedMath::TrySubtract(GridMin[Axis], FootprintMin[Axis], StartCm)
+			|| !VoxelLand::M5::CheckedMath::TrySubtract(GridMax[Axis], FootprintMax[Axis], EndCm))
+		{
+			return false;
+		}
+		const int64 First = StartCm / WidthCm + (StartCm % WidthCm > 0 ? 1 : 0);
+		const int64 Last = EndCm / WidthCm - (EndCm % WidthCm < 0 ? 1 : 0);
+		if (First < MIN_int32 || Last >= MAX_int32 || First > Last)
+		{
+			return false;
+		}
+		Bounds.MinChunk[Axis] = static_cast<int32>(First);
+		Bounds.MaxChunkExclusive[Axis] = static_cast<int32>(Last + 1);
+	}
+	Out = Bounds;
+	return true;
 }
 
 FVoxelLandM6FilterPlan FVoxelLandGenerator::MakeM6FilterPlan(const FVoxelLandChunkKey& Key) const

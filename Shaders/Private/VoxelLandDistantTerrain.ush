@@ -1,0 +1,114 @@
+#ifndef VOXELLAND_DISTANT_TERRAIN_USH
+#define VOXELLAND_DISTANT_TERRAIN_USH
+
+float VoxelLandDistantMapAxis(float Cell, float Span, float Count, float Spacing, float First,
+	float LowHaloDistance, float HighHaloDistance)
+{
+	if (Cell < 0.0)
+	{
+		return Cell * LowHaloDistance;
+	}
+	if (Cell >= Count)
+	{
+		return Span + (Cell - Count) * HighHaloDistance;
+	}
+	if (Count <= 1.0)
+	{
+		return Cell * Span;
+	}
+	if (Cell <= 1.0)
+	{
+		return Cell * First;
+	}
+	const float LastInterior = First + (Count - 2.0) * Spacing;
+	if (Cell >= Count - 1.0)
+	{
+		return lerp(LastInterior, Span, Cell - (Count - 1.0));
+	}
+	return First + (Cell - 1.0) * Spacing;
+}
+
+float2 VoxelLandDistantMapGrid(float2 Cell, float4 GridExtent, float4 AxisMapping, float4 HaloDistances)
+{
+	return float2(
+		VoxelLandDistantMapAxis(Cell.x, GridExtent.x, GridExtent.z, AxisMapping.x, AxisMapping.z,
+			HaloDistances.x, HaloDistances.z),
+		VoxelLandDistantMapAxis(Cell.y, GridExtent.y, GridExtent.w, AxisMapping.y, AxisMapping.w,
+			HaloDistances.y, HaloDistances.w));
+}
+
+float2 VoxelLandDistantVertexGridUV(Texture2D FractionPage, SamplerState FractionSampler,
+	float2 GridUV, float2 StitchUV, float2 Cells, float HasFraction)
+{
+	[branch]
+	if (StitchUV.x < 0.0 || HasFraction <= 0.5)
+	{
+		return GridUV;
+	}
+	const float Fraction = saturate(FractionPage.SampleLevel(FractionSampler, StitchUV, 0).r);
+	float2 Cell = GridUV * Cells;
+	if (StitchUV.y < 0.5)
+	{
+		Cell.y = floor(Cell.y) + Fraction;
+	}
+	else
+	{
+		Cell.x = floor(Cell.x) + Fraction;
+	}
+	return Cell / Cells;
+}
+
+float3 VoxelLandDistantDisplacement(Texture2D HeightPage, SamplerState HeightSampler,
+	Texture2D StitchPage, SamplerState StitchSampler, float2 GridUV, float2 StitchUV,
+	float2 CorrectedUV, float4 HeightUV, float2 Decode, float4 GridExtent, float4 AxisMapping)
+{
+	const float2 UV = GridUV * HeightUV.xy + HeightUV.zw;
+	const float2 Cell = CorrectedUV * GridExtent.zw;
+	float Encoded;
+	[branch]
+	if (StitchUV.x >= 0.0)
+	{
+		Encoded = StitchPage.SampleLevel(StitchSampler, StitchUV, 0).r;
+	}
+	else
+	{
+		Encoded = HeightPage.SampleLevel(HeightSampler, UV, 0).r;
+	}
+	const float4 NominalHalo = float4(AxisMapping.xy, AxisMapping.xy);
+	const float2 XYOffset = VoxelLandDistantMapGrid(Cell, GridExtent, AxisMapping, NominalHalo) - GridUV * GridExtent.xy;
+	return float3(XYOffset, mad(Encoded, Decode.y, Decode.x));
+}
+
+float3 VoxelLandDistantNormal(Texture2D HeightPage, SamplerState HeightSampler,
+	float2 GridUV, float4 HeightUV, float2 NormalStep, float HeightScale, float4 GridExtent, float4 AxisMapping,
+	float4 HaloDistances)
+{
+	const float2 UV = GridUV * HeightUV.xy + HeightUV.zw;
+	const float2 Dx = float2(NormalStep.x, 0.0);
+	const float2 Dy = float2(0.0, NormalStep.y);
+	const float LowX = HeightPage.SampleLevel(HeightSampler, UV - Dx, 0).r;
+	const float HighX = HeightPage.SampleLevel(HeightSampler, UV + Dx, 0).r;
+	const float LowY = HeightPage.SampleLevel(HeightSampler, UV - Dy, 0).r;
+	const float HighY = HeightPage.SampleLevel(HeightSampler, UV + Dy, 0).r;
+	const float2 Cell = GridUV * GridExtent.zw;
+	const float2 SampleSpan = VoxelLandDistantMapGrid(Cell + 1.0, GridExtent, AxisMapping, HaloDistances)
+		- VoxelLandDistantMapGrid(Cell - 1.0, GridExtent, AxisMapping, HaloDistances);
+	const float2 Grade = float2(HighX - LowX, HighY - LowY) * HeightScale / max(SampleSpan, 0.0001);
+	return normalize(float3(-Grade, 1.0));
+}
+
+float3 VoxelLandDistantColor(Texture2D MacroPage, SamplerState MacroSampler,
+	float2 GridUV, float4 MacroUV, float3 Tint, float HasMacroColor)
+{
+	[branch]
+	if (HasMacroColor > 0.5)
+	{
+		const float2 UV = GridUV * MacroUV.xy + MacroUV.zw;
+		// Horizon macro pages have one mip. Explicit LOD is valid in the
+		// material's closest-hit library where implicit derivatives are unavailable.
+		return MacroPage.SampleLevel(MacroSampler, UV, 0).rgb * Tint;
+	}
+	return Tint;
+}
+
+#endif

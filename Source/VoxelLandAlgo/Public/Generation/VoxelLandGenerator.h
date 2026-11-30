@@ -2,12 +2,15 @@
 
 #include "CoreMinimal.h"
 #include "Data/Structs/VoxelLandBackendOptions.h"
+#include "Data/Enums/VoxelLandChunkClassification.h"
 #include "Data/Structs/VoxelLandChunkData.h"
 #include "Data/Structs/VoxelLandError.h"
 #include "Data/Structs/VoxelLandProgramDraft.h"
 #include "Data/Structs/VoxelLandZoneProfile.h"
 #include "Generation/VoxelLandGeneratorSettings.h"
 
+class IVoxelLandOperator;
+class FVoxelLandOperatorRegistrySnapshot;
 class FVoxelLandWorkerContext;
 struct FVoxelLandWorkerContextImpl;
 
@@ -17,14 +20,18 @@ class VOXELLANDALGO_API FVoxelLandProgram
 public:
 	static FVoxelLandError Validate(
 		const FVoxelLandProgramDraft& Draft, TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
+	static FVoxelLandError Validate(const FVoxelLandProgramDraft& Draft, const FVoxelLandOperatorRegistrySnapshot& Providers,
+        TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe>& OutProgram);
 	const FVoxelLandProgramDraft& GetData() const { return Data; }
 	uint64 GetFingerprint() const { return Fingerprint; }
+	const TArray<TSharedPtr<const IVoxelLandOperator, ESPMode::ThreadSafe>>& GetOperators() const { return Operators; }
 
 private:
 	FVoxelLandProgram() = default;
 	FVoxelLandProgram(const FVoxelLandProgram&) = delete;
 	FVoxelLandProgram& operator=(const FVoxelLandProgram&) = delete;
 	FVoxelLandProgramDraft Data;
+	TArray<TSharedPtr<const IVoxelLandOperator, ESPMode::ThreadSafe>> Operators;
 	uint64 Fingerprint = 0;
 };
 
@@ -35,26 +42,46 @@ public:
 	static FVoxelLandError Create(const FVoxelLandGeneratorSettings& Settings,
 		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
 	FVoxelLandError CreateWorker(TUniquePtr<FVoxelLandWorkerContext>& OutWorker) const;
+    // Proof-only hint; chunk sampling still runs and remains authoritative.
+    EVoxelLandChunkClassification ClassifyChunkBeforeSampling(const FVoxelLandChunkKey& Key) const;
 	FVoxelLandError GenerateChunk(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
 		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk) const;
 	FVoxelLandError GenerateChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
 		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled) const;
-	// Evaluate 1..256 arbitrary world-space positions using the same VM and quantization as chunks.
+	// Explicit filter API. Compiled filter stages are also applied by GenerateChunk.
+	// Strength maps to uint16 by rounding Strength * 65535 to nearest; integer averages
+	// and blends round to nearest, ties away from zero. The source has a one-cell halo.
+	FVoxelLandError GenerateSmoothedChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
+		bool bEnabled, float Strength, TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk,
+		TFunctionRef<bool()> IsCancelled) const;
+	// Evaluate the pure VM stage at 1..256 positions; neighborhood filters apply only to chunks.
 	FVoxelLandError EvaluateSamples(
 		TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker, TArray<int16>& OutDensity) const;
+	// Raw finite values from the same pure VM stage before density quantization and filters.
+	FVoxelLandError EvaluateSamplesRaw(
+		TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker, TArray<float>& OutValues) const;
 	const FVoxelLandZoneProfile& GetProfile() const { return Profile; }
 	const FVoxelLandProgram& GetProgram() const { return *Program; }
 
 private:
+	FVoxelLandError EvaluateToWorkerBuffer(TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker) const;
+	FVoxelLandError GenerateExpandedDensity(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker, TFunctionRef<bool()> IsCancelled) const;
+	FVoxelLandError GenerateExternalFilteredChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
+        TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled) const;
+	FVoxelLandError GeneratePureChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
+		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk, TFunctionRef<bool()> IsCancelled) const;
 	FVoxelLandGenerator() = default;
 	FVoxelLandGenerator(const FVoxelLandGenerator&) = delete;
 	FVoxelLandGenerator& operator=(const FVoxelLandGenerator&) = delete;
 	TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
 	FVoxelLandZoneProfile Profile;
 	FVoxelLandBackendOptions Options;
+	bool bSmoothEnabled = false;
+	float SmoothStrength = 0.f;
 	TArray<float> FloatParameters;
 	TArray<int32> IntParameters;
 	TArray<int32> Seeds;
+	TArray<uint64> FullSeeds;
 	friend class FVoxelLandWorkerContext;
 	friend struct FVoxelLandWorkerContextImpl;
 };
@@ -69,6 +96,7 @@ public:
 
 private:
 	TUniquePtr<FVoxelLandWorkerContextImpl> Impl;
+	TArray<int16> SmoothScratch;
 	FVoxelLandWorkerContext();
 	friend class FVoxelLandGenerator;
 };

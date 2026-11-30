@@ -10,16 +10,32 @@ public class VoxelLandEditor : ModuleRules
             new string[]
             {
                 "Core",
+                "CoreUObject",
+                "VoxelLandData",
             }
         );
 
         PrivateDependencyModuleNames.AddRange(
             new string[]
             {
-                "CoreUObject",
                 "Engine",
+                "RenderCore",
                 "Slate",
-                "SlateCore"
+                "SlateCore",
+                "InputCore",
+                "VoxelLandAlgo",
+                "VoxelLand",
+                "VoxelLandRender",
+                "UnrealEd",
+                "AssetTools",
+                "AssetRegistry",
+                "GraphEditor",
+                "PropertyEditor",
+                "Projects",
+                "ToolMenus",
+                "ApplicationCore",
+                "EditorFramework",
+                "AdvancedPreviewScene"
             }
         );
     }

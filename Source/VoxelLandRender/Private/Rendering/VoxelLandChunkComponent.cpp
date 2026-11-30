@@ -9,6 +9,9 @@
 #include "SceneManagement.h"
 #include "StaticMeshResources.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#if WITH_EDITOR
+#include "Rendering/VoxelLandPreviewUploadObservation.h"
+#endif
 
 namespace
 {
@@ -28,10 +31,17 @@ class FVoxelLandChunkProxy final : public FPrimitiveSceneProxy
 {
 public:
 	FVoxelLandChunkProxy(
-		UVoxelLandChunkComponent* Component, TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> InMesh)
+		UVoxelLandChunkComponent* Component, TSharedPtr<const FVoxelLandMeshData, ESPMode::ThreadSafe> InMesh
+#if WITH_EDITOR
+		, TSharedPtr<FVoxelLandPreviewUploadObservation, ESPMode::ThreadSafe> InObservation
+#endif
+		)
 		: FPrimitiveSceneProxy(Component)
-		, Mesh(MoveTemp(InMesh))
-		, Factory(GetScene().GetFeatureLevel(), "VoxelLandChunk")
+		  , Mesh(MoveTemp(InMesh))
+		  , Factory(GetScene().GetFeatureLevel(), "VoxelLandChunk")
+#if WITH_EDITOR
+		  , UploadObservation(MoveTemp(InObservation))
+#endif
 	{
 		UMaterialInterface* Material = Component->GetMaterial(0);
 		if (!Material || !Material->GetMaterial() || Material->GetMaterial()->MaterialDomain != MD_Surface)
@@ -68,6 +78,13 @@ public:
 		Buffers.InitFromDynamicVertex(RHICmdList, &Factory, Vertices);
 		IndexBuffer.Indices = Mesh->Indices;
 		IndexBuffer.InitResource(RHICmdList);
+#if WITH_EDITOR
+		if (UploadObservation)
+		{
+			UploadObservation->RecordUpload(RHICmdList);
+			UploadObservation.Reset();
+		}
+#endif
 	}
 
 	virtual void GetDynamicMeshElements(const TArray<const FSceneView*>& Views, const FSceneViewFamily& ViewFamily,
@@ -82,11 +99,14 @@ public:
 			FMeshBatch& Batch = Collector.AllocateMesh();
 			Batch.VertexFactory = &Factory;
 			Batch.MaterialRenderProxy = MaterialProxy;
-			Batch.ReverseCulling = IsLocalToWorldDeterminantNegative();
+			// Surface Nets triangles follow the outward density gradient. Unreal's
+			// rasterizer front-face convention requires the opposite cull mode.
+			Batch.ReverseCulling = !IsLocalToWorldDeterminantNegative();
 			Batch.CastShadow = IsShadowCast(Views[ViewIndex]);
 			Batch.Type = PT_TriangleList;
 			Batch.DepthPriorityGroup = SDPG_World;
 			FMeshBatchElement& Element = Batch.Elements[0];
+			Element.PrimitiveUniformBuffer = GetUniformBuffer();
 			Element.IndexBuffer = &IndexBuffer;
 			Element.FirstIndex = 0;
 			Element.MinVertexIndex = 0;
@@ -122,6 +142,9 @@ private:
 	FStaticMeshVertexBuffers Buffers;
 	FVoxelLandIndexBuffer IndexBuffer;
 	FLocalVertexFactory Factory;
+#if WITH_EDITOR
+	TSharedPtr<FVoxelLandPreviewUploadObservation, ESPMode::ThreadSafe> UploadObservation;
+#endif
 	const FMaterialRenderProxy* MaterialProxy = nullptr;
 	FMaterialRelevance Relevance;
 };
@@ -138,21 +161,21 @@ bool UVoxelLandChunkComponent::SetMesh(TSharedPtr<const FVoxelLandMeshData, ESPM
 {
 	check(IsInGameThread());
 	if (!InMesh || InMesh->Vertices.IsEmpty() || InMesh->Indices.IsEmpty() || InMesh->Indices.Num() % 3 != 0
-		|| !InMesh->Bounds.IsValid)
+	    || !InMesh->Bounds.IsValid)
 	{
 		return false;
 	}
-	for (uint32 I : InMesh->Indices)
+	for (uint32 Index : InMesh->Indices)
 	{
-		if (I >= uint32(InMesh->Vertices.Num()))
+		if (Index >= static_cast<uint32>(InMesh->Vertices.Num()))
 		{
 			return false;
 		}
 	}
-	for (const auto& V : InMesh->Vertices)
+	for (const FVoxelLandMeshVertex& Vertex : InMesh->Vertices)
 	{
-		if (V.Position.ContainsNaN() || V.Normal.ContainsNaN() || V.Tangent.ContainsNaN()
-			|| !InMesh->Bounds.IsInsideOrOn(V.Position))
+		if (Vertex.Position.ContainsNaN() || Vertex.Normal.ContainsNaN() || Vertex.Tangent.ContainsNaN()
+		    || !InMesh->Bounds.IsInsideOrOn(Vertex.Position))
 		{
 			return false;
 		}
@@ -173,8 +196,25 @@ void UVoxelLandChunkComponent::ClearMesh()
 
 FPrimitiveSceneProxy* UVoxelLandChunkComponent::CreateSceneProxy()
 {
-	return Mesh && !Mesh->Indices.IsEmpty() ? new FVoxelLandChunkProxy(this, Mesh) : nullptr;
+	if (!Mesh || Mesh->Indices.IsEmpty())
+	{
+		return nullptr;
+	}
+	return new FVoxelLandChunkProxy(this, Mesh
+#if WITH_EDITOR
+		, MoveTemp(PreviewUploadObservation)
+#endif
+		);
 }
+
+#if WITH_EDITOR
+void UVoxelLandChunkComponent::SetPreviewUploadObservation(
+	TSharedPtr<FVoxelLandPreviewUploadObservation, ESPMode::ThreadSafe> InObservation)
+{
+	check(IsInGameThread());
+	PreviewUploadObservation = MoveTemp(InObservation);
+}
+#endif
 
 FBoxSphereBounds UVoxelLandChunkComponent::CalcBounds(const FTransform& LocalToWorld) const
 {

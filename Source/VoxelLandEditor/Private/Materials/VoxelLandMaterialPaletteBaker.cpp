@@ -5,6 +5,7 @@
 #include "Materials/VoxelLandTerrainMaterialBuilder.h"
 #include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
+#include "Data/Assets/Materials/VoxelLandSurfaceSourceTextures.h"
 #include "Rendering/Materials/VoxelLandTerrainHandoffParameters.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
@@ -17,6 +18,8 @@
 class FVoxelLandMaterialPaletteAuthoring final
 {
 public:
+	static bool bIsBaking;
+
 	[[nodiscard]] static bool BuildSlots(
 		const UVoxelLandMaterialPalette& Palette, TArray<FVoxelLandMaterialPaletteSlot>& OutSlots, FText& OutError)
 	{
@@ -37,6 +40,14 @@ public:
 			{
 				OutError =
 					FText::Format(LOCTEXT("MissingSlot", "Select a surface for slot {0}."), FText::AsNumber(Index));
+				return false;
+			}
+			FVoxelLandSurfaceSourceTextures Textures;
+			FText SourceError;
+			if (!Surface->ResolveSourceTextures(Textures, SourceError))
+			{
+				OutError = FText::Format(LOCTEXT("BadSurfaceBake", "Slot {0} ({1}): {2}"), FText::AsNumber(Index),
+					FText::FromString(Surface->GetPathName()), SourceError);
 				return false;
 			}
 			FVoxelLandMaterialPaletteSlot Slot;
@@ -63,11 +74,15 @@ public:
 		constexpr int32 MaxSampleAxis = 16;
 		for (int32 Index = 0; Index < Slots.Num(); ++Index)
 		{
-			UTexture2D* Texture = Palette.Surfaces[Index]->BaseColor.Get();
-			if (!Texture || !Texture->Source.IsValid())
+			FVoxelLandSurfaceSourceTextures Textures;
+			FText SourceError;
+			if (!Palette.Surfaces.IsValidIndex(Index) || !Palette.Surfaces[Index]
+				|| !Palette.Surfaces[Index]->ResolveSourceTextures(Textures, SourceError, false) || !Textures.BaseColor
+				|| !Textures.BaseColor->Source.IsValid())
 			{
 				continue;
 			}
+			UTexture2D* const Texture = Textures.BaseColor;
 			const FTextureSource::FMipLock Source(FTextureSource::ELockState::ReadOnly, &Texture->Source, 0);
 			if (!Source.IsValid())
 			{
@@ -176,13 +191,17 @@ public:
 	}
 };
 
+bool FVoxelLandMaterialPaletteAuthoring::bIsBaking = false;
+
 bool FVoxelLandMaterialPaletteBaker::Bake(UVoxelLandMaterialPalette& Palette, FText& OutError)
 {
-	if (!IsInGameThread())
+	if (!IsInGameThread() || FVoxelLandMaterialPaletteAuthoring::bIsBaking)
 	{
-		OutError = LOCTEXT("WrongThread", "Material palette baking requires the game thread.");
+		OutError = LOCTEXT("WrongThread", "Palette baking requires the game thread and one active bake.");
 		return false;
 	}
+	const TGuardValue<bool> InProgress(FVoxelLandMaterialPaletteAuthoring::bIsBaking, true);
+	const TStrongObjectPtr<UVoxelLandMaterialPalette> PaletteGuard(&Palette);
 	OutError = FText::GetEmpty();
 	const TStrongObjectPtr<UVoxelLandMaterialPalette> Staged(
 		NewObject<UVoxelLandMaterialPalette>(GetTransientPackage()));
@@ -208,6 +227,8 @@ bool FVoxelLandMaterialPaletteBaker::Bake(UVoxelLandMaterialPalette& Palette, FT
 	{
 		return false;
 	}
+	FVoxelLandMaterialPaletteAuthoring::BuildMacroColors(Palette, Staged->BakedSlots);
+	Palette.Modify();
 	TArray<FGuid> CheckedFingerprints;
 	if (!Palette.CaptureSourceFingerprints(CheckedFingerprints) || CheckedFingerprints != SourceFingerprints)
 	{
@@ -215,11 +236,9 @@ bool FVoxelLandMaterialPaletteBaker::Bake(UVoxelLandMaterialPalette& Palette, FT
 		return false;
 	}
 
-	Palette.Modify();
 	Palette.BakeVersion = Staged->BakeVersion;
 	Palette.LayoutIdentity = Staged->LayoutIdentity;
 	Palette.ShadingIdentity = Staged->ShadingIdentity;
-	FVoxelLandMaterialPaletteAuthoring::BuildMacroColors(Palette, Staged->BakedSlots);
 	Palette.DerivedAppearanceVersion = UVoxelLandMaterialPalette::CurrentDerivedAppearanceVersion;
 	Palette.BakedSlots = MoveTemp(Staged->BakedSlots);
 	Palette.BaseColorArray = Staged->BaseColorArray;

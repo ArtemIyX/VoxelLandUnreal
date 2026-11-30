@@ -5,6 +5,7 @@
 #include "Materials/MaterialInterface.h"
 #if WITH_EDITOR
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
+#include "Data/Assets/Materials/VoxelLandSurfaceSourceTextures.h"
 #include "Misc/DataValidation.h"
 #endif
 
@@ -130,7 +131,8 @@ bool UVoxelLandMaterialPalette::HasSingleSurfaceBake() const
 }
 
 #if WITH_EDITOR
-bool UVoxelLandMaterialPalette::CaptureSourceFingerprints(TArray<FGuid>& OutFingerprints) const
+bool UVoxelLandMaterialPalette::CaptureSourceFingerprints(
+	TArray<FGuid>& OutFingerprints, bool bRequireCurrentSurfaces) const
 {
 	OutFingerprints.Reset(Surfaces.Num());
 	for (const UVoxelLandSurfaceMaterial* Surface : Surfaces)
@@ -143,9 +145,12 @@ bool UVoxelLandMaterialPalette::CaptureSourceFingerprints(TArray<FGuid>& OutFing
 		FString Key = FString::Printf(TEXT("%s/%.17g/%.17g/%.17g/%.17g/%.17g/%.17g/%d"), *Surface->SurfaceId.ToString(),
 			Surface->TilePeriodCm, Surface->Tint.R, Surface->Tint.G, Surface->Tint.B, Surface->Tint.A,
 			Surface->HeightBlendContrast, static_cast<int32>(Surface->bAllowOpaqueBlendHeight));
-		if (!FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Surface->BaseColor)
-			|| !FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Surface->Normal)
-			|| !FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Surface->ORMH))
+		FVoxelLandSurfaceSourceTextures Textures;
+		FText SourceError;
+		if (!Surface->ResolveSourceTextures(Textures, SourceError, bRequireCurrentSurfaces)
+			|| !FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Textures.BaseColor)
+			|| !FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Textures.Normal)
+			|| !FVoxelLandPaletteValidation::AppendTextureFingerprint(Key, Textures.ORMH))
 		{
 			return false;
 		}
@@ -154,12 +159,12 @@ bool UVoxelLandMaterialPalette::CaptureSourceFingerprints(TArray<FGuid>& OutFing
 	return true;
 }
 
-bool UVoxelLandMaterialPalette::IsBakeStale() const
+bool UVoxelLandMaterialPalette::IsBakeStale(const bool bRequireCurrentSurfaces) const
 {
 	TArray<FGuid> Fingerprints;
 	return !HasSingleSurfaceBake() || DerivedAppearanceVersion != CurrentDerivedAppearanceVersion
-		|| SourceFingerprints.Num() != BakedSlots.Num() || !CaptureSourceFingerprints(Fingerprints)
-		|| SourceFingerprints != Fingerprints;
+		|| SourceFingerprints.Num() != BakedSlots.Num()
+		|| !CaptureSourceFingerprints(Fingerprints, bRequireCurrentSurfaces) || SourceFingerprints != Fingerprints;
 }
 
 EDataValidationResult UVoxelLandMaterialPalette::IsDataValid(FDataValidationContext& Context) const

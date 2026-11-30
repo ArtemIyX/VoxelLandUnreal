@@ -3,6 +3,7 @@
 #include "VoxelLandMaterialTextureChannel.h"
 #include "Data/Assets/Materials/VoxelLandMaterialPalette.h"
 #include "Data/Assets/Materials/VoxelLandSurfaceMaterial.h"
+#include "Data/Assets/Materials/VoxelLandSurfaceSourceTextures.h"
 #include "Engine/Texture2D.h"
 #include "Engine/Texture2DArray.h"
 #include "Misc/App.h"
@@ -63,14 +64,20 @@ public:
 	[[nodiscard]] static UTexture2D* GetTexture(
 		const UVoxelLandSurfaceMaterial& Surface, const EVoxelLandMaterialTextureChannel Channel)
 	{
+		FVoxelLandSurfaceSourceTextures Textures;
+		FText Error;
+		if (!Surface.ResolveSourceTextures(Textures, Error, false))
+		{
+			return nullptr;
+		}
 		switch (Channel)
 		{
 			case EVoxelLandMaterialTextureChannel::BaseColor:
-				return Surface.BaseColor;
+				return Textures.BaseColor;
 			case EVoxelLandMaterialTextureChannel::Normal:
-				return Surface.Normal;
+				return Textures.Normal;
 			case EVoxelLandMaterialTextureChannel::ORMH:
-				return Surface.ORMH;
+				return Textures.ORMH;
 		}
 		checkNoEntry();
 		return nullptr;
@@ -180,6 +187,11 @@ public:
 	}
 };
 
+int64 FVoxelLandMaterialArrayBaker::EstimateDesktopCookedSlice(const int64 Width, const int64 Height)
+{
+	return FVoxelLandMaterialSource::EstimateDesktopCookedSlice(Width, Height);
+}
+
 bool FVoxelLandMaterialArrayBaker::TryAddSourceBytes(
 	const int64 BytesPerSlice, const int32 SliceCount, int64& InOutSourceBytes)
 {
@@ -245,7 +257,7 @@ bool FVoxelLandMaterialArrayBaker::ValidateSourceBudget(const UVoxelLandMaterial
 				Resource, TotalSourceBytes + SliceBytes * Slots, MaxStagedSourceBytes);
 			return false;
 		}
-		TotalCookedBytes += FVoxelLandMaterialSource::EstimateDesktopCookedSlice(Width, Height) * Slots;
+		TotalCookedBytes += EstimateDesktopCookedSlice(Width, Height) * Slots;
 		if (TotalCookedBytes > MaxCookedPayloadBytes)
 		{
 			OutError = FVoxelLandMaterialSource::BudgetError(Palette,

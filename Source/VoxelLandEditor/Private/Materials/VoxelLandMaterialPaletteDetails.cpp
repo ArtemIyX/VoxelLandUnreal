@@ -65,11 +65,11 @@ FText FVoxelLandMaterialPaletteDetails::GetStatus(const TWeakObjectPtr<UVoxelLan
 	{
 		return LOCTEXT("Unbaked", "Palette needs a bake");
 	}
-	if (Palette->IsBakeStale())
+	if (Palette->IsBakeStale(false))
 	{
 		return LOCTEXT("Stale", "Source changes need a new bake");
 	}
-	return LOCTEXT("Current", "Bake is current");
+	return LOCTEXT("Current", "Latest surface textures are published. Bake Palette checks recipe freshness.");
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -38,7 +38,8 @@ public class VoxelLandEditor : ModuleRules
                 "ToolMenus",
                 "ApplicationCore",
                 "EditorFramework",
-                "AdvancedPreviewScene"
+                "AdvancedPreviewScene",
+                "MaterialBaking"
             }
         );
     }

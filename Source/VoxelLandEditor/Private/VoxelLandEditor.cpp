@@ -5,6 +5,7 @@
 #include "Worlds/Assets/VoxelLandSurfaceMaterialFactory.h"
 #include "Worlds/Validation/VoxelLandWorldEditorValidation.h"
 #include "Materials/VoxelLandMaterialPaletteDetails.h"
+#include "Materials/VoxelLandSurfaceMaterialDetails.h"
 #include "Data/Graph/Sources/VoxelLandGraphOutputs.h"
 #include "Operators/VoxelLandOperator.h"
 #include "AssetToolsModule.h"
@@ -334,6 +335,8 @@ void FVoxelLandEditorModule::StartupModule()
 		FOnGetDetailCustomizationInstance::CreateStatic(&FVoxelLandWorldSettingsDetails::MakeInstance));
 	PropertyEditor.RegisterCustomClassLayout(TEXT("VoxelLandMaterialPalette"),
 		FOnGetDetailCustomizationInstance::CreateStatic(&FVoxelLandMaterialPaletteDetails::MakeInstance));
+	PropertyEditor.RegisterCustomClassLayout(TEXT("VoxelLandSurfaceMaterial"),
+		FOnGetDetailCustomizationInstance::CreateStatic(&FVoxelLandSurfaceMaterialDetails::MakeInstance));
 	PinFactory = MakeShared<FVoxelLandGraphPinFactory>();
 	FEdGraphUtilities::RegisterVisualPinFactory(PinFactory);
 	FModuleManager::LoadModuleChecked<FVoxelLandAlgoModule>(TEXT("VoxelLandAlgo"));
@@ -453,6 +456,7 @@ void FVoxelLandEditorModule::ShutdownModule()
 			FModuleManager::GetModuleChecked<FPropertyEditorModule>(TEXT("PropertyEditor"));
 		PropertyEditor.UnregisterCustomClassLayout(TEXT("VoxelLandWorldConfig"));
 		PropertyEditor.UnregisterCustomClassLayout(TEXT("VoxelLandMaterialPalette"));
+		PropertyEditor.UnregisterCustomClassLayout(TEXT("VoxelLandSurfaceMaterial"));
 	}
 	FEdGraphUtilities::UnregisterVisualPinFactory(PinFactory);
 	PinFactory.Reset();

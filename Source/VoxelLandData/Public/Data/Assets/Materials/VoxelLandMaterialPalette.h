@@ -73,7 +73,7 @@ public:
 	[[nodiscard]] static FGuid MakeLayoutIdentity(TConstArrayView<FVoxelLandMaterialPaletteSlot> Slots);
 
 #if WITH_EDITOR
-	[[nodiscard]] bool IsBakeStale() const;
+	[[nodiscard]] bool IsBakeStale(bool bRequireCurrentSurfaces = true) const;
 	virtual EDataValidationResult IsDataValid(FDataValidationContext& Context) const override;
 #endif
 
@@ -81,7 +81,8 @@ private:
 	friend class FVoxelLandMaterialPaletteBaker;
 
 #if WITH_EDITOR
-	[[nodiscard]] bool CaptureSourceFingerprints(TArray<FGuid>& OutFingerprints) const;
+	[[nodiscard]] bool CaptureSourceFingerprints(
+		TArray<FGuid>& OutFingerprints, bool bRequireCurrentSurfaces = true) const;
 #endif
 
 #if WITH_EDITORONLY_DATA

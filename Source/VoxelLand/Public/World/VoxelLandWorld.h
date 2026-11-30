@@ -7,15 +7,16 @@
 
 class FVoxelLandGenerator;
 class UVoxelLandWorldSettings;
+class UVoxelLandM4WorldConfig;
 class UPrimitiveComponent;
 class FVoxelLandInitializationJob;
 class FVoxelLandDemoJob;
-class FVoxelLandModule;
 class UMaterialInterface;
 #if WITH_EDITOR
 class FPackageReloadedEvent;
 enum class EPackageReloadPhase : uint8;
 #endif
+struct FVoxelLandM4SavedWorld;
 struct FVoxelLandWorldState;
 struct FVoxelLandTestBarrier;
 struct FVoxelLandReloadTestBarrier;
@@ -60,6 +61,14 @@ public:
 	// Copies settings on the game thread and initializes asynchronously. No work starts in BeginPlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
 	bool InitializeFromSettings(UVoxelLandWorldSettings* Settings);
+	// Explicit M4 startup. The entire requested startup radius must fit the selected mode.
+	// Admission reserves a conservative 128 MiB estimate per retained grid under
+	// voxel.M4.PrepassBudgetMiB; actual allocator/backend usage is not measured.
+	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
+	bool InitializeM4FromSettings(UVoxelLandM4WorldConfig* Settings, FIntVector StartupChunk);
+	// The caller supplies an already-deserialized, trusted saved record. Material
+	// presentation remains under caller control. Validation runs asynchronously.
+	bool InitializeM4FromSavedWorld(const FVoxelLandM4SavedWorld& Saved, FIntVector StartupChunk);
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Initialization")
 	void CancelInitialization();
 	UPROPERTY(BlueprintAssignable, Category = "VoxelLand|Initialization")
@@ -68,6 +77,12 @@ public:
 	bool bInitializing = false;
 	UPROPERTY(BlueprintReadOnly, Category = "VoxelLand|Initialization")
 	FString LastInitializationError;
+	// Last completed camera-demand update. Nonzero means some requested chunks
+	// could not be generated within the active M4 field's supported bounds.
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Streaming")
+	int32 M4RejectedCameraDemandCount = 0;
+	UPROPERTY(BlueprintReadOnly, Transient, Category = "VoxelLand|Streaming")
+	FString M4FirstCameraDemandRejection;
 	// Optional demonstration, started explicitly by a manager or test setup after BeginPlay.
 	UFUNCTION(BlueprintCallable, Category = "VoxelLand|Demo")
 	void StartDemo();
@@ -82,6 +97,10 @@ public:
 	void ReleaseDataChunk(FIntVector Coordinate);
 	UFUNCTION(BlueprintPure, Category = "VoxelLand|Data")
 	bool HasDataChunk(FIntVector Coordinate) const;
+	// Returns the latest asynchronous failure for a still-resident chunk. A new
+	// explicit request clears the failure and retries; releasing may retire it.
+	UFUNCTION(BlueprintPure, Category = "VoxelLand|Data")
+	bool GetDataChunkError(FIntVector Coordinate, FString& OutError) const;
 	TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe> FindChunk(const FVoxelLandChunkKey& Key) const;
 	void SetRegionHidden(FIntVector Region, bool bRegionHidden);
 	void SetTerrainMaterial(UMaterialInterface* Material);
@@ -95,6 +114,7 @@ public:
 	int32 GetDemandedChunkCount() const;
 	bool IsChunkDemanded(FIntVector Coordinate) const;
 	bool HasWorldStateForTests() const { return State.IsValid(); }
+	void SetPresentationHookForTests(TFunction<void()>&& Hook) { PresentationHookForTests = MoveTemp(Hook); }
 #if WITH_EDITOR
     void SetInitReloadBarrierForTests(TSharedPtr<FVoxelLandReloadTestBarrier, ESPMode::ThreadSafe> Barrier) { InitReloadBarrierForTests = MoveTemp(Barrier); }
     void OnInitObjectsReplacedForTests(const TMap<UObject*, UObject*>& Map) { HandleInitObjectsReplaced(Map); }
@@ -128,6 +148,8 @@ private:
 	void PumpCompletions();
 	void Dispatch();
 	void HandleWorldBeginTearDown(UWorld* World);
+	void BindWorldTearDown();
+	void UnbindWorldTearDown();
 	void ShutdownInternal(bool bDestroyRegionActors);
 	void StopPendingInitialization();
 #if WITH_EDITOR
@@ -143,7 +165,6 @@ private:
 	void PollInitialization();
 	void StopDemo();
 	void PollDemo();
-	friend class FVoxelLandModule;
 	TSharedPtr<FVoxelLandInitializationJob, ESPMode::ThreadSafe> PendingInitialization;
 	TFuture<void> InitializationTask;
 	TSharedPtr<FVoxelLandDemoJob, ESPMode::ThreadSafe> PendingDemo;
@@ -151,6 +172,9 @@ private:
 	uint64 ConfigurationEpoch = 0;
 	bool bLifecycleEnded = false;
 	FDelegateHandle WorldTearDownHandle;
+#if WITH_DEV_AUTOMATION_TESTS
+	TFunction<void()> PresentationHookForTests;
+#endif
 	TUniquePtr<FVoxelLandWorldState> State;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<AVoxelLandRegion>> Regions;

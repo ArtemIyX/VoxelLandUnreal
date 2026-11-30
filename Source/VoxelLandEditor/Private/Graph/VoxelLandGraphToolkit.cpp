@@ -1,10 +1,13 @@
 #include "Graph/VoxelLandGraphToolkit.h"
+#include "Data/Assets/VoxelLandM4ControlGraph.h"
+#include "../VoxelLandM4EditorBake.h"
 #include "Operators/VoxelLandOperator.h"
 #include "Graph/VoxelLandEditorFloat.h"
 #include "Data/VoxelLandBuiltinCatalog.h"
 #include "Data/Structs/VoxelLandCanonicalWriter.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/PackageReload.h"
+#include "UObject/SoftObjectPath.h"
 #include "RenderCommandFence.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Data/Structs/VoxelLandReloadTestBarrier.h"
@@ -13,15 +16,24 @@
 #include "Graph/VoxelLandEditorSchema.h"
 #include "Graph/VoxelLandEditorOperator.h"
 #include "Graph/VoxelLandPreviewViewport.h"
+#include "Graph/VoxelLandM4Inspection.h"
+#include "Graph/VoxelLandM4InspectionReport.h"
+#include "Graph/VoxelLandM4PreviewCurves.h"
+#include "Graph/VoxelLandM4StageMap.h"
 #include "Graph/VoxelLandPreviewScene.h"
 #include "Data/Assets/VoxelLandTerrainGraph.h"
 #include "Data/Assets/VoxelLandGraphFunction.h"
 #include "Data/Assets/VoxelLandWorldSettings.h"
+#include "Data/Assets/VoxelLandM4WorldConfig.h"
+#include "Data/Structs/VoxelLandM4WorldSnapshot.h"
+#include "World/VoxelLandM4Preparation.h"
 #include "Data/Assets/VoxelLandMaterialSetup.h"
 #include "Data/Enums/VoxelLandBuiltinNode.h"
 #include "Data/VoxelLandGraphFunctionCapture.h"
 #include "Data/VoxelLandGraphFunctionId.h"
 #include "Generation/VoxelLandGenerator.h"
+#include "Generation/VoxelLandM4HeightGrid.h"
+#include "Generation/VoxelLandM4ControlGrid.h"
 #include "Graph/VoxelLandGraphCompiler.h"
 #include "Graph/VoxelLandProgramCodec.h"
 #include "Generation/VoxelLandMeshing.h"
@@ -50,6 +62,7 @@
 #include "IDetailsView.h"
 #include "PropertyEditorModule.h"
 #include "ScopedTransaction.h"
+#include "Misc/TransactionObjectEvent.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SComboButton.h"
@@ -57,16 +70,38 @@
 #include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SExpandableArea.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Containers/Ticker.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Images/SImage.h"
 #include "HAL/PlatformApplicationMisc.h"
+#include "Misc/App.h"
 
 #define LOCTEXT_NAMESPACE "VoxelLandGraphToolkit"
 
 namespace
 {
+DECLARE_MULTICAST_DELEGATE_OneParam(FM4ControlGraphChanged, UVoxelLandTerrainGraph*);
+FM4ControlGraphChanged M4ControlGraphChanged;
+void M4ClearNamedPrograms(UVoxelLandM4ControlGraph* Graph)
+{
+	if (!Graph)
+	{
+		return;
+	}
+	const bool bHadPrograms = !Graph->ContinentalProgram.Instructions.IsEmpty()
+						   || !Graph->MountainProgram.Instructions.IsEmpty()
+						   || !Graph->PeaksProgram.Instructions.IsEmpty();
+	Graph->ContinentalProgram = {};
+	Graph->MountainProgram = {};
+	Graph->PeaksProgram = {};
+	if (bHadPrograms)
+	{
+		Graph->MarkPackageDirty();
+		M4ControlGraphChanged.Broadcast(Graph);
+	}
+}
 TAutoConsoleVariable<int32> CVarVoxelLandPreviewGPUUploadTiming(
 	TEXT("VoxelLand.Preview.GPUUploadTiming"), 0,
 	TEXT("Observe preview buffer upload GPU fences on supported D3D12 editor previews."), ECVF_Default);
@@ -315,6 +350,59 @@ public:
 		return !Cancel->Load();
 	}
 
+	static bool RunPrepared(const TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& Generator,
+		int32 HorizontalRadius, int32 VerticalRadius, const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel,
+		FResult& Meshes, FString& Error)
+	{
+		return RunPreparedRange(
+			Generator, HorizontalRadius, -VerticalRadius, VerticalRadius - 1, Cancel, Meshes, Error);
+	}
+
+	static bool RunPreparedRange(const TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& Generator,
+		int32 HorizontalRadius, int32 MinZ, int32 MaxZ, const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe>& Cancel,
+		FResult& Meshes, FString& Error, uint64 MaxRetainedMeshBytes = MAX_uint64)
+	{
+		if (!Generator || Cancel->Load())
+		{
+			return false;
+		}
+		TUniquePtr<FVoxelLandWorkerContext> Worker;
+		if (const FVoxelLandError Failure = Generator->CreateWorker(Worker))
+		{
+			Error = Failure.Message;
+			return false;
+		}
+		FVoxelLandMeshingScratch Scratch;
+		uint64 RetainedMeshBytes = 0;
+		for (int32 Z = MinZ; Z <= MaxZ; ++Z)
+		{
+			for (int32 Y = -HorizontalRadius; Y <= HorizontalRadius; ++Y)
+			{
+				for (int32 X = -HorizontalRadius; X <= HorizontalRadius; ++X)
+				{
+					const int32 PreviousCount = Meshes.Num();
+					if (!Generate(*Generator, *Worker, Scratch, FIntVector(X, Y, Z),
+							Generator->GetProfile().VoxelSizeCm, Cancel, Meshes, Error))
+					{
+						return false;
+					}
+					if (Meshes.Num() > PreviousCount)
+					{
+						const FVoxelLandMeshData& Mesh = *Meshes.Last().Value;
+						RetainedMeshBytes +=
+							uint64(Mesh.Vertices.GetAllocatedSize()) + uint64(Mesh.Indices.GetAllocatedSize());
+						if (RetainedMeshBytes + uint64(Meshes.GetAllocatedSize()) > MaxRetainedMeshBytes)
+						{
+							Error = TEXT("Inspection mesh buffers exceed the 64 MiB retention limit.");
+							return false;
+						}
+					}
+				}
+			}
+		}
+		return !Cancel->Load();
+	}
+
 private:
 	static bool Generate(const FVoxelLandGenerator& Generator, FVoxelLandWorkerContext& Worker,
 		FVoxelLandMeshingScratch& Scratch, FIntVector Position, float VoxelSize,
@@ -337,8 +425,8 @@ private:
 		}
 		TSharedPtr<FVoxelLandMeshData, ESPMode::ThreadSafe> Mesh = MakeShared<FVoxelLandMeshData,
 			ESPMode::ThreadSafe>();
-		const EVoxelLandMeshResult Result = VoxelLandMeshing::BuildSurfaceNets(*Chunk, VoxelSize, Scratch, *Mesh,
-			[&Cancel] { return Cancel->Load(); });
+		const EVoxelLandMeshResult Result = VoxelLandMeshing::BuildSurfaceNets(
+			*Chunk, VoxelSize, Scratch, *Mesh, [&Cancel] { return Cancel->Load(); }, Generator.IsM4Unlimited());
 		if (Result != EVoxelLandMeshResult::Success)
 		{
 			Error = TEXT("Preview meshing failed or was cancelled.");
@@ -432,6 +520,9 @@ public:
 	uint64 TargetRevision = 0;
 	uint64 SourceHash = 0;
 	bool bNodePreview = false;
+	bool bNamedM4 = false;
+	FGuid NamedOutputIds[3];
+	FVoxelLandSerializedProgram NamedPrograms[3];
 	FVoxelLandGraphSnapshot Snapshot;
 	bool bSuccess = false;
 	FString Error;
@@ -450,6 +541,29 @@ public:
 	int32 ChunkCount = 18;
 	bool bSuccess = false;
 	bool bNoise2D = false;
+	bool bM4 = false;
+	bool bM4Inspection = false;
+	bool bHasM4HeightRange = false;
+	bool bHasM4StageStats = false;
+	FVoxelLandM4StageStats M4StageStats;
+	int32 M4MinHeightQ8 = 0;
+	int32 M4MaxHeightQ8 = 0;
+	int32 M4MinChunkZ = 0;
+	int32 M4MaxChunkZ = 0;
+	int64 M4MinX = 0;
+	int64 M4MinY = 0;
+	int64 M4MaxX = 0;
+	int64 M4MaxY = 0;
+	// Members are destroyed in reverse order: release the validation permit
+	// only after both bounded input snapshots have been destroyed.
+	TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> M4ValidationLease;
+	TSharedPtr<FVoxelLandM4WorldSnapshot, ESPMode::ThreadSafe> M4Snapshot;
+	TSharedPtr<FVoxelLandM4WorldSnapshot, ESPMode::ThreadSafe> M4ExecutionSnapshot;
+	TWeakObjectPtr<UVoxelLandM4WorldConfig> M4Config;
+	TWeakObjectPtr<UVoxelLandTerrainGraph> M4Continental;
+	TWeakObjectPtr<UVoxelLandTerrainGraph> M4Mountain;
+	TWeakObjectPtr<UVoxelLandTerrainGraph> M4Peaks;
+	TArray<uint8> M4StagePixels;
 	TArray<uint8> NoisePixels;
 	float NoiseMin = 0.0f;
 	float NoiseMax = 0.0f;
@@ -488,6 +602,18 @@ FVoxelLandGraphToolkit::~FVoxelLandGraphToolkit()
 
 void FVoxelLandGraphToolkit::Stop()
 {
+	QuiesceForModuleShutdown();
+	M4StageBrush.SetResourceObject(nullptr);
+	M4StageTexture = nullptr;
+	M4ControlsBrush.SetResourceObject(nullptr);
+	M4ControlsTexture = nullptr;
+	NoiseBrush.SetResourceObject(nullptr);
+	NoiseTexture = nullptr;
+	ClearPreview();
+}
+
+void FVoxelLandGraphToolkit::QuiesceForModuleShutdown()
+{
 	if (bStopped)
 	{
 		return;
@@ -498,11 +624,14 @@ void FVoxelLandGraphToolkit::Stop()
 		GEditor->UnregisterForUndo(this);
 		bRegisteredForUndo = false;
 	}
+	M4ControlGraphChanged.Remove(M4ControlGraphChangedHandle);
 	FCoreUObjectDelegates::OnPackageReloaded.Remove(PackageReloadHandle);
 	FCoreUObjectDelegates::OnObjectsReplaced.Remove(ObjectsReplacedHandle);
 	FCoreUObjectDelegates::OnObjectsReinstanced.Remove(ObjectsReinstancedHandle);
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(MaterialSetupChangedHandle);
+	FCoreUObjectDelegates::OnObjectTransacted.Remove(M4ObjectTransactedHandle);
 	MaterialSetupChangedHandle.Reset();
+	M4ObjectTransactedHandle.Reset();
 	FEditorDelegates::PreBeginPIE.Remove(BeginPIEHandle);
 	FEditorDelegates::EndPIE.Remove(EndPIEHandle);
 	BeginPIEHandle.Reset();
@@ -529,9 +658,6 @@ void FVoxelLandGraphToolkit::Stop()
 	WorkerTasks.Reset();
 	CompileWork.Reset();
 	PreviewWork.Reset();
-	NoiseBrush.SetResourceObject(nullptr);
-	NoiseTexture = nullptr;
-	ClearPreview();
 }
 
 void FVoxelLandGraphToolkit::AddReferencedObjects(FReferenceCollector& Collector)
@@ -541,7 +667,10 @@ void FVoxelLandGraphToolkit::AddReferencedObjects(FReferenceCollector& Collector
 	Collector.AddReferencedObjects(PreviewComponents);
 	Collector.AddReferencedObject(PreviewMaterial);
 	Collector.AddReferencedObject(NoiseTexture);
+	Collector.AddReferencedObject(M4StageTexture);
+	Collector.AddReferencedObject(M4ControlsTexture);
 	Collector.AddReferencedObject(PreviewSettings);
+	Collector.AddReferencedObject(M4PreviewConfig);
 }
 
 FText FVoxelLandGraphToolkit::GetBaseToolkitName() const
@@ -558,6 +687,7 @@ bool FVoxelLandGraphToolkit::StoreCompiledProgram(UVoxelLandTerrainGraph& Graph,
 	Graph.Modify();
 	Graph.CompiledProgram = MoveTemp(Payload);
 	Graph.MarkPackageDirty();
+	M4ControlGraphChanged.Broadcast(&Graph);
 	return true;
 }
 
@@ -565,8 +695,12 @@ void FVoxelLandGraphToolkit::Open(UVoxelLandTerrainGraph* InAsset, EToolkitMode:
 	const TSharedPtr<IToolkitHost>& Host)
 {
 	Asset = InAsset;
+	M4ControlGraphChangedHandle =
+		M4ControlGraphChanged.AddRaw(this, &FVoxelLandGraphToolkit::M4ControlGraphSourceChanged);
 	MaterialSetupChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this,
 		&FVoxelLandGraphToolkit::MaterialSetupPropertyChanged);
+	M4ObjectTransactedHandle =
+		FCoreUObjectDelegates::OnObjectTransacted.AddRaw(this, &FVoxelLandGraphToolkit::M4ObjectTransacted);
 	PackageReloadHandle = FCoreUObjectDelegates::OnPackageReloaded.AddRaw(this,
 		&FVoxelLandGraphToolkit::PackageReloaded);
 	ObjectsReplacedHandle = FCoreUObjectDelegates::OnObjectsReplaced.AddRaw(this,
@@ -654,6 +788,11 @@ void FVoxelLandGraphToolkit::InitializePreviewForTests()
 	EndPIEHandle = FEditorDelegates::EndPIE.AddRaw(this, &FVoxelLandGraphToolkit::EndPIE);
 }
 
+UWorld* FVoxelLandGraphToolkit::GetPreviewWorldForTests() const
+{
+	return PreviewScene ? PreviewScene->GetWorld() : nullptr;
+}
+
 FBox FVoxelLandGraphToolkit::GetPreviewBoundsForTests() const
 {
 	return PreviewViewport ? PreviewViewport->GetTerrainBounds() : FBox(ForceInit);
@@ -696,8 +835,12 @@ void FVoxelLandGraphToolkit::CopyPasteNodesForTests(const TArray<UEdGraphNode*>&
 void FVoxelLandGraphToolkit::InitializeForTests(UVoxelLandTerrainGraph* InAsset)
 {
 	Asset = InAsset;
+	M4ControlGraphChangedHandle =
+		M4ControlGraphChanged.AddRaw(this, &FVoxelLandGraphToolkit::M4ControlGraphSourceChanged);
 	MaterialSetupChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this,
 		&FVoxelLandGraphToolkit::MaterialSetupPropertyChanged);
+	M4ObjectTransactedHandle =
+		FCoreUObjectDelegates::OnObjectTransacted.AddRaw(this, &FVoxelLandGraphToolkit::M4ObjectTransacted);
 	PackageReloadHandle = FCoreUObjectDelegates::OnPackageReloaded.AddRaw(this,
 		&FVoxelLandGraphToolkit::PackageReloaded);
 	ObjectsReplacedHandle = FCoreUObjectDelegates::OnObjectsReplaced.AddRaw(this,
@@ -874,27 +1017,44 @@ FReply FVoxelLandGraphToolkit::AddParameter(EVoxelLandGraphValueType Type)
 
 TSharedRef<SDockTab> FVoxelLandGraphToolkit::SpawnDiagnostics(const FSpawnTabArgs&)
 {
-	return SNew(SDockTab)
-		[
-			SNew(SVerticalBox)
-			+ SVerticalBox::Slot().AutoHeight().Padding(4)
-			[
-				SNew(STextBlock).AutoWrapText(true).Text_Raw(this, &FVoxelLandGraphToolkit::StatusText)
-			]
-		];
+	return SNew(
+		SDockTab)[SNew(SScrollBox)
+				  + SScrollBox::Slot()
+					  [SNew(SVerticalBox)
+						  + SVerticalBox::Slot().AutoHeight().Padding(4)
+							  [SNew(STextBlock).AutoWrapText(true).Text_Raw(this, &FVoxelLandGraphToolkit::StatusText)]
+						  + SVerticalBox::Slot().AutoHeight().Padding(4)[SNew(STextBlock)
+								  .AutoWrapText(true)
+								  .Text_Raw(this, &FVoxelLandGraphToolkit::M4StageInspectorText)]
+						  + SVerticalBox::Slot().AutoHeight().Padding(
+							  4)[SNew(SBox).WidthOverride(256).HeightOverride(256).Visibility_Lambda([this] {
+								return M4StageTexture ? EVisibility::Visible : EVisibility::Collapsed;
+							})[SNew(SImage).Image_Raw(this, &FVoxelLandGraphToolkit::GetM4StageBrush)]]
+						  + SVerticalBox::Slot().AutoHeight().Padding(
+							  4)[SNew(SBox).WidthOverride(384).HeightOverride(128).Visibility_Lambda([this] {
+								return M4ControlsTexture ? EVisibility::Visible : EVisibility::Collapsed;
+							})[SNew(SImage).Image_Raw(this, &FVoxelLandGraphToolkit::GetM4ControlsBrush)]]]];
 }
 
 FText FVoxelLandGraphToolkit::StatusText() const
 {
-	const FString Mode = bNoisePreview
-		                     ? FString::Printf(TEXT("2D noise %s - %s. "),
-			                     bNoiseStandalone ? TEXT("standalone coordinates") : TEXT("graph-wired slice"),
-			                     *PreviewTargetLabel)
-		                     : PreviewNodeId.IsValid()
-		                     ? FString::Printf(TEXT("Node preview - %s. "), *PreviewTargetLabel)
-		                     : TEXT("Root preview. ");
+	const FString Mode =
+		bM4Preview ? FString(bM4Inspection ? TEXT("M4 2 km inspection. ") : TEXT("M4 terrain preview. "))
+		: bNoisePreview
+			? FString::Printf(TEXT("2D noise %s - %s. "),
+				  bNoiseStandalone ? TEXT("standalone coordinates") : TEXT("graph-wired slice"), *PreviewTargetLabel)
+		: PreviewNodeId.IsValid() ? FString::Printf(TEXT("Node preview - %s. "), *PreviewTargetLabel)
+								  : TEXT("Root preview. ");
 	return FText::FromString(
 		Mode + Status + (MaterialDiagnostic.IsEmpty() ? FString() : TEXT(" ") + MaterialDiagnostic));
+}
+
+FText FVoxelLandGraphToolkit::M4StageInspectorText() const
+{
+	return FText::FromString(
+		M4StageDiagnostics.IsEmpty()
+			? TEXT("M4 global-stage inspector: generate a finite M4 preview to inspect its completed height grid.")
+			: M4StageDiagnostics);
 }
 
 bool FVoxelLandGraphToolkit::ResolveDiagnosticTarget(UEdGraphNode*& OutNode, UEdGraphPin*& OutPin) const
@@ -939,190 +1099,147 @@ FReply FVoxelLandGraphToolkit::FocusError()
 TSharedRef<SDockTab> FVoxelLandGraphToolkit::SpawnPreview(const FSpawnTabArgs&)
 {
 	return SNew(SDockTab)
-		[
-			SNew(SVerticalBox)
+		[SNew(SVerticalBox)
+			+ SVerticalBox::Slot()
+				.AutoHeight()[SNew(STextBlock).Text_Raw(this, &FVoxelLandGraphToolkit::StatusText).AutoWrapText(true)]
 			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(STextBlock).Text_Raw(this, &FVoxelLandGraphToolkit::StatusText).AutoWrapText(true)
-			]
+				[SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().FillWidth(1)[SNew(SObjectPropertyEntryBox)
+							.AllowedClass(UVoxelLandM4WorldConfig::StaticClass())
+							.ObjectPath_Raw(this, &FVoxelLandGraphToolkit::M4PreviewConfigPath)
+							.OnObjectChanged_Raw(this, &FVoxelLandGraphToolkit::M4PreviewConfigChanged)]
+					+ SHorizontalBox::Slot().AutoWidth()
+						[SNew(SButton).Text(LOCTEXT("M4PreviewGenerate", "Preview M4 world")).OnClicked_Lambda([this] {
+							bM4Preview = true;
+							bM4Inspection = false;
+							bNoisePreview = false;
+							StartM4Preview();
+							return FReply::Handled();
+						})]
+					+ SHorizontalBox::Slot().AutoWidth()
+						[SNew(SButton).Text(LOCTEXT("M4Inspect2km", "Inspect from 2 km")).OnClicked_Lambda([this] {
+							bM4Preview = true;
+							bM4Inspection = true;
+							bNoisePreview = false;
+							StartM4Preview();
+							return FReply::Handled();
+						})]
+					+ SHorizontalBox::Slot().AutoWidth()
+						[SNew(SButton).Text(LOCTEXT("M4CopyInspection", "Copy inspection details")).OnClicked_Lambda([this] {
+							if (!M4InspectionDetails.IsEmpty())
+							{
+								FString Details = M4InspectionDetails;
+								FVector Location;
+								FRotator Rotation;
+								float Fov = 0.f;
+								FIntPoint Resolution;
+								if (PreviewViewport
+									&& PreviewViewport->GetCameraDetails(Location, Rotation, Fov, Resolution))
+								{
+									Details += FString::Printf(
+										TEXT(
+											"\nView at time of copy: %s; rotation %s; horizontal FOV %.2f degrees; viewport %d x %d."),
+										*Location.ToString(), *Rotation.ToString(), Fov, Resolution.X, Resolution.Y);
+								}
+								FPlatformApplicationMisc::ClipboardCopy(*Details);
+							}
+							return FReply::Handled();
+						})]]
 			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SComboButton)
-					.ButtonContent()
-					[
-						SNew(STextBlock).Text(LOCTEXT("PreviewOutput", "Preview selected output"))
-					]
-					.OnGetMenuContent_Raw(this, &FVoxelLandGraphToolkit::BuildPreviewTargetMenu)
-				]
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SButton)
-					.Text(LOCTEXT("PreviewRoot", "Preview graph output"))
-					.OnClicked_Raw(this, &FVoxelLandGraphToolkit::ReturnToRootPreview)
-				]
-			]
+				[SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SComboButton)
+							.ButtonContent()[SNew(STextBlock).Text(LOCTEXT("PreviewOutput", "Preview selected output"))]
+							.OnGetMenuContent_Raw(this, &FVoxelLandGraphToolkit::BuildPreviewTargetMenu)]
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+							.Text(LOCTEXT("PreviewRoot", "Preview graph output"))
+							.OnClicked_Raw(this, &FVoxelLandGraphToolkit::ReturnToRootPreview)]]
 			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SButton)
-					.Text(LOCTEXT("NoiseWired", "2D noise: graph-wired"))
-					.ToolTipText(LOCTEXT("NoiseWiredTip",
-						"Sample the selected noise node with its existing graph connections."))
-					.OnClicked_Lambda([this] { return SelectNoisePreview(false); })
-				]
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SButton)
-					.Text(LOCTEXT("NoiseStandalone", "2D noise: standalone"))
-					.ToolTipText(LOCTEXT("NoiseStandaloneTip",
-						"Temporarily substitute XY and Z positions for the selected noise node's coordinate inputs."))
-					.OnClicked_Lambda([this] { return SelectNoisePreview(true); })
-				]
-			]
+				[SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+							.Text(LOCTEXT("NoiseWired", "2D noise: graph-wired"))
+							.ToolTipText(LOCTEXT(
+								"NoiseWiredTip", "Sample the selected noise node with its existing graph connections."))
+							.OnClicked_Lambda([this] { return SelectNoisePreview(false); })]
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+							.Text(LOCTEXT("NoiseStandalone", "2D noise: standalone"))
+							.ToolTipText(LOCTEXT("NoiseStandaloneTip",
+								"Temporarily substitute XY and Z positions for the selected noise node's coordinate inputs."))
+							.OnClicked_Lambda([this] { return SelectNoisePreview(true); })]]
+			+ SVerticalBox::Slot()
+				.AutoHeight()[SNew(SHorizontalBox).Visibility_Lambda([this] {
+					return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed;
+				})
+							  + SHorizontalBox::Slot().AutoWidth().VAlign(
+								  VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("NoiseSpacing", "Spacing (cm/pixel)"))]
+							  + SHorizontalBox::Slot().FillWidth(1)[SNew(SSpinBox<float>)
+									  .MinValue(0.01f)
+									  .MaxValue(100000.0f)
+									  .Value_Lambda([this] { return NoiseSpacingCm; })
+									  .OnValueCommitted_Raw(this, &FVoxelLandGraphToolkit::SetNoiseSpacing)]
+							  + SHorizontalBox::Slot().AutoWidth().VAlign(
+								  VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("NoiseSlice", "World Z (cm)"))]
+							  + SHorizontalBox::Slot().FillWidth(1)[SNew(SSpinBox<float>)
+									  .MinValue(-10000000.0f)
+									  .MaxValue(10000000.0f)
+									  .Value_Lambda([this] { return NoiseSliceZCm; })
+									  .OnValueCommitted_Raw(this, &FVoxelLandGraphToolkit::SetNoiseSlice)]]
+			+ SVerticalBox::Slot().AutoHeight()[SNew(STextBlock)
+					.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed; })
+					.Text(LOCTEXT("NoiseLegend",
+						"128 x 128; X right, Y up. Black = -1, grey = 0, white = +1; values outside [-1, 1] clip. Graph-wired mode samples the graph at world Z; Z only affects connected inputs."))
+					.AutoWrapText(true)]
 			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed; })
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-				[
-					SNew(STextBlock).Text(LOCTEXT("NoiseSpacing", "Spacing (cm/pixel)"))
-				]
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[
-					SNew(SSpinBox<float>)
-					.MinValue(0.01f)
-					.MaxValue(100000.0f)
-					.Value_Lambda([this] { return NoiseSpacingCm; })
-					.OnValueCommitted_Raw(this, &FVoxelLandGraphToolkit::SetNoiseSpacing)
-				]
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-				[
-					SNew(STextBlock).Text(LOCTEXT("NoiseSlice", "World Z (cm)"))
-				]
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[
-					SNew(SSpinBox<float>)
-					.MinValue(-10000000.0f)
-					.MaxValue(10000000.0f)
-					.Value_Lambda([this] { return NoiseSliceZCm; })
-					.OnValueCommitted_Raw(this, &FVoxelLandGraphToolkit::SetNoiseSlice)
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(STextBlock)
-				.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed; })
-				.Text(LOCTEXT("NoiseLegend",
-					"128 x 128; X right, Y up. Black = -1, grey = 0, white = +1; values outside [-1, 1] clip. Graph-wired mode samples the graph at world Z; Z only affects connected inputs."))
-				.AutoWrapText(true)
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-				[
-					SNew(STextBlock).Text(LOCTEXT("Seed", "Seed"))
-				]
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[
-					SNew(SEditableTextBox)
-					.Text_Lambda([this] { return FText::AsCultureInvariant(LexToString(PreviewSeed)); })
-					.OnTextCommitted_Raw(this, &FVoxelLandGraphToolkit::SeedCommitted)
-				]
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SButton).Text(LOCTEXT("FrameTerrain", "Frame terrain (F)")).OnClicked_Raw(this,
-						&FVoxelLandGraphToolkit::FramePreviewTerrain)
-				]
-				+ SHorizontalBox::Slot().AutoWidth()
-				[
-					SNew(SButton).Text(LOCTEXT("ResetCamera", "Reset camera")).OnClicked_Raw(this,
-						&FVoxelLandGraphToolkit::ResetPreviewCamera)
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SObjectPropertyEntryBox)
-				.AllowedClass(UMaterialInterface::StaticClass())
-				.ObjectPath_Raw(this, &FVoxelLandGraphToolkit::MaterialPickerPath)
-				.OnObjectChanged_Raw(this, &FVoxelLandGraphToolkit::MaterialChanged)
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SObjectPropertyEntryBox)
-				.AllowedClass(UVoxelLandWorldSettings::StaticClass())
-				.ObjectPath_Raw(this, &FVoxelLandGraphToolkit::SettingsPickerPath)
-				.OnObjectChanged_Raw(this, &FVoxelLandGraphToolkit::SettingsChanged)
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
-				[
-					SNew(STextBlock).Text(LOCTEXT("Radius", "Preview radius (XY / Z)"))
-				]
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[
-					SNew(SSpinBox<int32>)
-					.MinValue(1)
-					.MaxValue(2)
-					.Value_Lambda([this] { return PreviewHorizontalRadius; })
-					.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) {
-						CommitPreviewRadius(Value, true);
-					})
-				]
-				+ SHorizontalBox::Slot().FillWidth(1)
-				[
-					SNew(SSpinBox<int32>)
-					.MinValue(1)
-					.MaxValue(2)
-					.Value_Lambda([this] { return PreviewVerticalRadius; })
-					.OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) {
-						CommitPreviewRadius(Value, false);
-					})
-				]
-			]
-			+ SVerticalBox::Slot().AutoHeight()
-			[
-				SNew(SExpandableArea).InitiallyCollapsed(true).HeaderContent()
-				[
-					SNew(STextBlock).Text(LOCTEXT("PreviewSettings", "Transient preview settings and overrides"))
-				]
-				.BodyContent()
-				[
-					SNew(SBox).MaxDesiredHeight(250)
-					[
-						PreviewDetails.ToSharedRef()
-					]
-				]
-			]
-			+ SVerticalBox::Slot().FillHeight(1)
-			[
-				SNew(SBox)
-				.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Collapsed : EVisibility::Visible; })
-				[
-					PreviewViewport.ToSharedRef()
-				]
-			]
-			+ SVerticalBox::Slot().FillHeight(1)
-			[
-				SNew(SBox)
-				.HAlign(HAlign_Center)
-				.VAlign(VAlign_Center)
-				.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed; })
-				[
-					SNew(SBox).WidthOverride(384.0f).HeightOverride(384.0f)
-					[
-						SNew(SImage).Image_Raw(this, &FVoxelLandGraphToolkit::GetNoiseBrush)
-					]
-				]
-			]
-		];
+				[SNew(SHorizontalBox)
+					+ SHorizontalBox::Slot().AutoWidth().VAlign(
+						VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("Seed", "Seed"))]
+					+ SHorizontalBox::Slot().FillWidth(1)[SNew(SEditableTextBox)
+							.Text_Lambda([this] { return FText::AsCultureInvariant(LexToString(PreviewSeed)); })
+							.OnTextCommitted_Raw(this, &FVoxelLandGraphToolkit::SeedCommitted)]
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+							.Text(LOCTEXT("FrameTerrain", "Frame terrain (F)"))
+							.OnClicked_Raw(this, &FVoxelLandGraphToolkit::FramePreviewTerrain)]
+					+ SHorizontalBox::Slot().AutoWidth()[SNew(SButton)
+							.Text(LOCTEXT("ResetCamera", "Reset camera"))
+							.OnClicked_Raw(this, &FVoxelLandGraphToolkit::ResetPreviewCamera)]]
+			+ SVerticalBox::Slot().AutoHeight()[SNew(SObjectPropertyEntryBox)
+					.AllowedClass(UMaterialInterface::StaticClass())
+					.ObjectPath_Raw(this, &FVoxelLandGraphToolkit::MaterialPickerPath)
+					.OnObjectChanged_Raw(this, &FVoxelLandGraphToolkit::MaterialChanged)]
+			+ SVerticalBox::Slot().AutoHeight()[SNew(SObjectPropertyEntryBox)
+					.AllowedClass(UVoxelLandWorldSettings::StaticClass())
+					.ObjectPath_Raw(this, &FVoxelLandGraphToolkit::SettingsPickerPath)
+					.OnObjectChanged_Raw(this, &FVoxelLandGraphToolkit::SettingsChanged)]
+			+ SVerticalBox::Slot()
+				.AutoHeight()[SNew(SHorizontalBox)
+							  + SHorizontalBox::Slot().AutoWidth().VAlign(
+								  VAlign_Center)[SNew(STextBlock).Text(LOCTEXT("Radius", "Preview radius (XY / Z)"))]
+							  + SHorizontalBox::Slot().FillWidth(1)[SNew(SSpinBox<int32>)
+									  .MinValue(1)
+									  .MaxValue(2)
+									  .Value_Lambda([this] { return PreviewHorizontalRadius; })
+									  .OnValueCommitted_Lambda(
+										  [this](int32 Value, ETextCommit::Type) { CommitPreviewRadius(Value, true); })]
+							  + SHorizontalBox::Slot().FillWidth(1)[SNew(SSpinBox<int32>)
+									  .MinValue(1)
+									  .MaxValue(2)
+									  .Value_Lambda([this] { return PreviewVerticalRadius; })
+									  .OnValueCommitted_Lambda([this](int32 Value, ETextCommit::Type) {
+										  CommitPreviewRadius(Value, false);
+									  })]]
+			+ SVerticalBox::Slot().AutoHeight()[SNew(SExpandableArea)
+					.InitiallyCollapsed(true)
+					.HeaderContent()[SNew(STextBlock)
+							.Text(LOCTEXT("PreviewSettings", "Transient preview settings and overrides"))]
+					.BodyContent()[SNew(SBox).MaxDesiredHeight(250)[PreviewDetails.ToSharedRef()]]]
+			+ SVerticalBox::Slot().FillHeight(1)[SNew(SBox).Visibility_Lambda([this] {
+				  return bNoisePreview ? EVisibility::Collapsed : EVisibility::Visible;
+			  })[PreviewViewport.ToSharedRef()]]
+			+ SVerticalBox::Slot().FillHeight(1)[SNew(SBox)
+					.HAlign(HAlign_Center)
+					.VAlign(VAlign_Center)
+					.Visibility_Lambda([this] { return bNoisePreview ? EVisibility::Visible : EVisibility::Collapsed; })
+						[SNew(SBox).WidthOverride(384.0f).HeightOverride(
+							384.0f)[SNew(SImage).Image_Raw(this, &FVoxelLandGraphToolkit::GetNoiseBrush)]]]];
 }
 
 TSharedRef<SWidget> FVoxelLandGraphToolkit::BuildFunctionOutputMenu()
@@ -1239,6 +1356,8 @@ void FVoxelLandGraphToolkit::SelectPreviewTarget(FGuid NodeId, FGuid PinId, FStr
 	{
 		return;
 	}
+	bM4Preview = false;
+	ClearM4StageMap();
 	bNoisePreview = false;
 	PreviewNodeId = NodeId;
 	PreviewPinId = PinId;
@@ -1253,6 +1372,8 @@ void FVoxelLandGraphToolkit::SelectPreviewTarget(FGuid NodeId, FGuid PinId, FStr
 FReply FVoxelLandGraphToolkit::SelectNoisePreview(bool bStandalone)
 {
 	if (bStopped || bPIE || bReloadPaused || !GraphWidget) { return FReply::Handled(); }
+	bM4Preview = false;
+	ClearM4StageMap();
 	if (Asset && Asset->IsA<UVoxelLandGraphFunction>())
 	{
 		CancelPreview();
@@ -1349,8 +1470,10 @@ const FSlateBrush* FVoxelLandGraphToolkit::GetNoiseBrush() const
 
 FReply FVoxelLandGraphToolkit::ReturnToRootPreview()
 {
-	if (!bStopped && !bPIE && !bReloadPaused && PreviewNodeId.IsValid())
+	if (!bStopped && !bPIE && !bReloadPaused && (PreviewNodeId.IsValid() || bM4Preview))
 	{
+		bM4Preview = false;
+		ClearM4StageMap();
 		bNoisePreview = false;
 		PreviewNodeId.Invalidate();
 		PreviewPinId.Invalidate();
@@ -1574,11 +1697,16 @@ void FVoxelLandGraphToolkit::CreateMirror()
 	}
 	if (Asset->Nodes.IsEmpty() && !Asset->IsA<UVoxelLandGraphFunction>())
 	{
+		UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Asset);
 		UVoxelLandEditorNode* Output = NewObject<UVoxelLandEditorNode>(Graph, NAME_None, RF_Transactional);
-		Output->Kind = int32(EVoxelLandBuiltinNode::DensityOutput);
+		Output->Kind = int32(Named ? EVoxelLandBuiltinNode::M4HeightOutput : EVoxelLandBuiltinNode::DensityOutput);
 		Output->CreateNewGuid();
 		Graph->AddNode(Output, false, false);
 		Output->AllocateDefaultPins();
+		if (Named)
+		{
+			Named->HeightOutputId = Output->NodeGuid;
+		}
 	}
 	Asset->MarkPackageDirty();
 	bLoading = false;
@@ -1639,7 +1767,8 @@ bool FVoxelLandGraphToolkit::CaptureMirror(FString& Error, FVoxelLandGraphDiagno
 	Stored.Parameters = Asset->Parameters;
 	Stored.Nodes = Asset->Nodes;
 	Stored.Links = Asset->Links;
-	if (FVoxelLandProgramCodec::SourceFingerprint(Stored) != MirrorHash || !SamePinNames(Stored.Nodes, Snapshot.Nodes))
+	const bool bSemanticSourceChanged = FVoxelLandProgramCodec::SourceFingerprint(Stored) != MirrorHash;
+	if (bSemanticSourceChanged || !SamePinNames(Stored.Nodes, Snapshot.Nodes))
 	{
 		if (!GIsTransacting)
 		{
@@ -1648,6 +1777,12 @@ bool FVoxelLandGraphToolkit::CaptureMirror(FString& Error, FVoxelLandGraphDiagno
 		Asset->Nodes = Snapshot.Nodes;
 		Asset->Links = Snapshot.Links;
 		Asset->MarkPackageDirty();
+		// Function dependencies already propagate through the registry revision;
+		// this signal handles direct control graphs in other open toolkits.
+		if (bSemanticSourceChanged && !Asset->IsA<UVoxelLandGraphFunction>())
+		{
+			M4ControlGraphChanged.Broadcast(Asset);
+		}
 		if (Asset->IsA<UVoxelLandGraphFunction>())
 		{
 			FVoxelLandEditorOperatorRegistry::NotifyFunctionChanged();
@@ -1661,7 +1796,18 @@ bool FVoxelLandGraphToolkit::CaptureMirror(FString& Error, FVoxelLandGraphDiagno
 		return false;
 	}
 	const uint64 NewHash = FVoxelLandProgramCodec::SourceFingerprint(Snapshot);
-	if (NewHash != LastSourceHash)
+	bool bM4OutputChanged = false;
+	if (const UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Asset))
+	{
+		const FGuid Current[] = {
+			Named->HeightOutputId, Named->ContinentalOutputId, Named->MountainOutputId, Named->PeaksOutputId};
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			bM4OutputChanged |= LastM4OutputIds[Index] != Current[Index];
+			LastM4OutputIds[Index] = Current[Index];
+		}
+	}
+	if (NewHash != LastSourceHash || bM4OutputChanged)
 	{
 		LastSourceHash = NewHash;
 		++Revision;
@@ -1678,8 +1824,28 @@ void FVoxelLandGraphToolkit::PostUndo(bool bSuccess)
 		{
 			FVoxelLandEditorOperatorRegistry::NotifyFunctionChanged();
 		}
+		const uint64 PreviousRevision = Revision;
 		SynchronizeGraph();
 		SynchronizePreviewSettings(true);
+		if (bM4Preview && M4PreviewConfig)
+		{
+			const bool bEditedAssetIsControl =
+				Asset == M4PreviewConfig->Continental.Graph || Asset == M4PreviewConfig->Mountain.Graph
+				|| Asset == M4PreviewConfig->Peaks.Graph
+				|| M4FunctionDependencies.ContainsByPredicate(
+					[this](const TWeakObjectPtr<UObject>& Item) { return Item.Get() == Asset; });
+			if (bM4UndoMaterialChange)
+			{
+				const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
+				ApplyPreviewMaterial(Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr);
+			}
+			if (bM4UndoSemanticChange || (bEditedAssetIsControl && PreviousRevision != Revision))
+			{
+				StartM4Preview();
+			}
+		}
+		bM4UndoSemanticChange = false;
+		bM4UndoMaterialChange = false;
 		if (PreviewDetails)
 		{
 			PreviewDetails->ForceRefresh();
@@ -1701,6 +1867,11 @@ void FVoxelLandGraphToolkit::PostUndo(bool bSuccess)
 			++PanelRefreshCountForTests;
 #endif
 		}
+	}
+	else
+	{
+		bM4UndoSemanticChange = false;
+		bM4UndoMaterialChange = false;
 	}
 }
 
@@ -1794,9 +1965,79 @@ void FVoxelLandGraphToolkit::RequestCompile()
 	FVoxelLandGraphDiagnostic Diagnostic;
 	if (!PreviewNodeId.IsValid() && !CaptureMirror(Error, &Diagnostic))
 	{
+		M4ClearNamedPrograms(Cast<UVoxelLandM4ControlGraph>(Asset));
 		ErrorDiagnostic = MoveTemp(Diagnostic);
 		Status = FString::Printf(TEXT("Error; preview stale: %s"), *Error);
 		return;
+	}
+	if (!PreviewNodeId.IsValid())
+	{
+		if (UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Asset))
+		{
+			FVoxelLandGraphSnapshot Source;
+			FVoxelLandGraphSnapshot Projections[3];
+			const EVoxelLandM4ControlChannel Channels[] = {EVoxelLandM4ControlChannel::Continental,
+				EVoxelLandM4ControlChannel::Mountain, EVoxelLandM4ControlChannel::Peaks};
+			bool bCaptured = Named->CaptureSnapshot(Source, Error);
+			for (int32 I = 0; bCaptured && I < 3; ++I)
+			{
+				bCaptured = Named->ProjectSnapshot(Source, Channels[I], Projections[I], Error);
+			}
+			if (!bCaptured)
+			{
+				M4ClearNamedPrograms(Named);
+				Status = FString::Printf(TEXT("Error; M4 preview stale: %s"), *Error);
+				return;
+			}
+			const TSharedRef<FVoxelLandCompileWork, ESPMode::ThreadSafe> Work =
+				MakeShared<FVoxelLandCompileWork, ESPMode::ThreadSafe>();
+			Work->Revision = Revision;
+			Work->TargetRevision = PreviewTargetRevision;
+			Work->SourceHash = FVoxelLandProgramCodec::SourceFingerprint(Source);
+			Work->bNamedM4 = true;
+			for (int32 I = 0; I < 3; ++I)
+			{
+				Work->NamedOutputIds[I] = Named->GetOutputId(Channels[I]);
+			}
+			CompileWork = Work;
+			Status = TEXT("Compiling M4 control outputs; prior preview is stale.");
+			WorkerTasks.Add(Async(EAsyncExecution::ThreadPool,
+				[P0 = MoveTemp(Projections[0]), P1 = MoveTemp(Projections[1]), P2 = MoveTemp(Projections[2]), Work]() {
+					const double Started = FPlatformTime::Seconds();
+					const FVoxelLandGraphSnapshot* Inputs[] = {&P0, &P1, &P2};
+					Work->bSuccess = true;
+					for (int32 I = 0; I < 3; ++I)
+					{
+						FVoxelLandProgramDraft Draft;
+						TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
+						if (!FVoxelLandGraphCompiler::Compile(*Inputs[I], Draft, Work->Error))
+						{
+							Work->bSuccess = false;
+							break;
+						}
+						if (const FVoxelLandError Failure = FVoxelLandProgram::Validate(Draft, Program))
+						{
+							Work->Error = Failure.Message;
+							Work->bSuccess = false;
+							break;
+						}
+						if (const FVoxelLandError Failure = VoxelLandM4ControlGrid::ValidateProgram(*Program))
+						{
+							Work->Error = Failure.Message;
+							Work->bSuccess = false;
+							break;
+						}
+						if (!FVoxelLandProgramCodec::Pack(*Inputs[I], *Program, Work->NamedPrograms[I], Work->Error))
+						{
+							Work->bSuccess = false;
+							break;
+						}
+					}
+					Work->CompileMs = (FPlatformTime::Seconds() - Started) * 1000.0;
+					Work->Done.Store(true);
+				}));
+			return;
+		}
 	}
 	FVoxelLandGraphSnapshot Snapshot;
 	bool bValidDefaults = true;
@@ -2077,6 +2318,9 @@ void FVoxelLandGraphToolkit::DuplicateSelected()
 
 void FVoxelLandGraphToolkit::CancelPreview()
 {
+	// A report can describe only the currently accepted inspection view.
+	// Semantic edits, cancellation, reload and PIE invalidate it immediately.
+	M4InspectionDetails.Reset();
 	PreviewFence.Reset();
 	++PreviewRevision;
 	bPreviewRequested = false;
@@ -2110,8 +2354,19 @@ void FVoxelLandGraphToolkit::EndPIE(bool)
 	RequestCompile();
 }
 
+void FVoxelLandGraphToolkit::ClearM4StageMap()
+{
+	M4StageBrush.SetResourceObject(nullptr);
+	M4StageTexture = nullptr;
+	M4ControlsBrush.SetResourceObject(nullptr);
+	M4ControlsTexture = nullptr;
+	M4StageDiagnostics.Reset();
+	M4InspectionDetails.Reset();
+}
+
 void FVoxelLandGraphToolkit::ClearPreview()
 {
+	ClearM4StageMap();
 	if (PreviewViewport)
 	{
 		PreviewViewport->SetTerrainBounds(FBox(ForceInit));
@@ -2215,9 +2470,23 @@ void FVoxelLandGraphToolkit::PackageReloaded(EPackageReloadPhase Phase, FPackage
 		const bool bGraphAffected = Asset && Asset->GetOutermost() == Package;
 		const UObject* Setup = PreviewSettings ? PreviewSettings->MaterialSetup.Get() : nullptr;
 		const UObject* Selected = SelectedPreviewSettings.Get();
-		if (bGraphAffected || (Setup && Setup->GetOutermost() == Package) ||
-		    (Selected && Selected->GetOutermost() == Package) || (
-			    PreviewMaterial && PreviewMaterial->GetOutermost() == Package))
+		const bool bM4FunctionAffected =
+			M4FunctionDependencies.ContainsByPredicate([Package](const TWeakObjectPtr<UObject>& Dependency) {
+				const UObject* Object = Dependency.Get();
+				return Object && Object->GetOutermost() == Package;
+			});
+		const bool bM4Affected =
+			bM4FunctionAffected
+			|| M4PreviewConfig
+				   && (M4PreviewConfig->GetOutermost() == Package
+					   || (M4PreviewConfig->Continental.Graph
+						   && M4PreviewConfig->Continental.Graph->GetOutermost() == Package)
+					   || (M4PreviewConfig->Mountain.Graph
+						   && M4PreviewConfig->Mountain.Graph->GetOutermost() == Package)
+					   || (M4PreviewConfig->Peaks.Graph && M4PreviewConfig->Peaks.Graph->GetOutermost() == Package));
+		if (bGraphAffected || (Setup && Setup->GetOutermost() == Package)
+			|| (Selected && Selected->GetOutermost() == Package)
+			|| (PreviewMaterial && PreviewMaterial->GetOutermost() == Package) || bM4Affected)
 		{
 			bPackageReloadInProgress = true;
 			PauseForReload(bGraphAffected);
@@ -2252,7 +2521,18 @@ void FVoxelLandGraphToolkit::ObjectsReplaced(const TMap<UObject*, UObject*>& Rep
 			}
 		}
 	}
-	if (bGraphAffected || Replacements.Contains(PreviewSettings))
+	const bool bM4FunctionAffected =
+		M4FunctionDependencies.ContainsByPredicate([&Replacements](const TWeakObjectPtr<UObject>& Dependency) {
+			UObject* Object = Dependency.Get();
+			return Object && Replacements.Contains(Object);
+		});
+	const bool bM4Affected =
+		bM4FunctionAffected
+		|| M4PreviewConfig
+			   && (Replacements.Contains(M4PreviewConfig) || Replacements.Contains(M4PreviewConfig->Continental.Graph)
+				   || Replacements.Contains(M4PreviewConfig->Mountain.Graph)
+				   || Replacements.Contains(M4PreviewConfig->Peaks.Graph));
+	if (bGraphAffected || Replacements.Contains(PreviewSettings) || bM4Affected)
 	{
 		PauseForReload(true);
 		Stop();
@@ -2275,8 +2555,97 @@ void FVoxelLandGraphToolkit::ObjectsReinstanced(const TMap<UObject*, UObject*>&)
 	}
 }
 
-void FVoxelLandGraphToolkit::MaterialSetupPropertyChanged(UObject* Object, FPropertyChangedEvent&)
+void FVoxelLandGraphToolkit::M4ObjectTransacted(UObject* Object, const FTransactionObjectEvent& Event)
 {
+	if (bStopped || !bM4Preview || !M4PreviewConfig || !Object
+		|| Event.GetEventType() != ETransactionObjectEventType::UndoRedo)
+	{
+		return;
+	}
+	if (Object == M4PreviewConfig)
+	{
+		if (Event.HasNonPropertyChanges() || !Event.HasPropertyChanges())
+		{
+			bM4UndoSemanticChange = true;
+			return;
+		}
+		for (const FName Property : Event.GetChangedProperties())
+		{
+			if (Property == GET_MEMBER_NAME_CHECKED(UVoxelLandM4WorldConfig, MaterialSetup))
+			{
+				bM4UndoMaterialChange = true;
+			}
+			else
+			{
+				bM4UndoSemanticChange = true;
+			}
+		}
+		return;
+	}
+	if (Object == M4PreviewConfig->MaterialSetup.Get())
+	{
+		bM4UndoMaterialChange = true;
+		return;
+	}
+	if (Object == M4PreviewConfig->Continental.Graph || Object == M4PreviewConfig->Mountain.Graph
+		|| Object == M4PreviewConfig->Peaks.Graph
+		|| M4FunctionDependencies.ContainsByPredicate(
+			[Object](const TWeakObjectPtr<UObject>& Item) { return Item.Get() == Object; }))
+	{
+		// EditorGraph is layout-only; other changes or unknown transaction
+		// metadata conservatively invalidate the control program.
+		const TArray<FName>& Properties = Event.GetChangedProperties();
+		const bool bOnlyLayout = !Event.HasNonPropertyChanges() && !Properties.IsEmpty()
+							  && Properties.ContainsByPredicate([](FName Name) {
+									 return Name == GET_MEMBER_NAME_CHECKED(UVoxelLandTerrainGraph, EditorGraph);
+								 })
+							  && Properties.Num() == 1;
+		bM4UndoSemanticChange |= !bOnlyLayout;
+	}
+}
+
+void FVoxelLandGraphToolkit::M4ControlGraphSourceChanged(UVoxelLandTerrainGraph* Changed)
+{
+	// The originating toolkit already schedules compilation/preview through
+	// its own mirror. Do not create a reentrant notification cycle.
+	if (bStopped || bPIE || bReloadPaused || !bM4Preview || !M4PreviewConfig || !Changed || Changed == Asset)
+	{
+		return;
+	}
+	if (Changed == M4PreviewConfig->Continental.Graph || Changed == M4PreviewConfig->Mountain.Graph
+		|| Changed == M4PreviewConfig->Peaks.Graph)
+	{
+		StartM4Preview();
+	}
+}
+
+void FVoxelLandGraphToolkit::MaterialSetupPropertyChanged(UObject* Object, FPropertyChangedEvent& Event)
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+	if (!bStopped && !GIsTransacting && bM4Preview && M4PreviewConfig)
+	{
+		if ((Object == M4PreviewConfig
+				&& Event.GetPropertyName() == GET_MEMBER_NAME_CHECKED(UVoxelLandM4WorldConfig, MaterialSetup))
+			|| (Object && Object == M4PreviewConfig->MaterialSetup.Get()))
+		{
+			const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
+			ApplyPreviewMaterial(Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr);
+			return;
+		}
+		const bool bM4FunctionAffected =
+			Object && M4FunctionDependencies.ContainsByPredicate([Object](const TWeakObjectPtr<UObject>& Dependency) {
+				return Dependency.Get() == Object;
+			});
+		if (bM4FunctionAffected || Object == M4PreviewConfig || Object == M4PreviewConfig->Continental.Graph
+			|| Object == M4PreviewConfig->Mountain.Graph || Object == M4PreviewConfig->Peaks.Graph)
+		{
+			StartM4Preview();
+			return;
+		}
+	}
 	if (!bStopped && !GIsTransacting && PreviewSettings && PreviewSettings->MaterialSetup.Get() == Object)
 	{
 		SynchronizePreviewSettings(true);
@@ -2285,6 +2654,8 @@ void FVoxelLandGraphToolkit::MaterialSetupPropertyChanged(UObject* Object, FProp
 
 void FVoxelLandGraphToolkit::ApplyPreviewMaterial(UMaterialInterface* Material)
 {
+	// A material change alters the inspected image without regenerating terrain.
+	M4InspectionDetails.Reset();
 	SelectedPreviewMaterial = Material;
 #if WITH_DEV_AUTOMATION_TESTS
 	++MaterialApplyCountForTests;
@@ -2327,6 +2698,25 @@ FString FVoxelLandGraphToolkit::MaterialPickerPath() const
 FString FVoxelLandGraphToolkit::SettingsPickerPath() const
 {
 	return SelectedPreviewSettings.ToSoftObjectPath().ToString();
+}
+
+FString FVoxelLandGraphToolkit::M4PreviewConfigPath() const
+{
+	return M4PreviewConfig ? M4PreviewConfig->GetPathName() : FString();
+}
+
+void FVoxelLandGraphToolkit::M4PreviewConfigChanged(const FAssetData& Settings)
+{
+	UVoxelLandM4WorldConfig* Source = Cast<UVoxelLandM4WorldConfig>(Settings.GetAsset());
+	if (Settings.IsValid() && !Source)
+	{
+		return;
+	}
+	M4PreviewConfig = Source;
+	if (bM4Preview)
+	{
+		StartM4Preview();
+	}
 }
 
 void FVoxelLandGraphToolkit::SettingsChanged(const FAssetData& Settings)
@@ -2478,8 +2868,286 @@ bool FVoxelLandGraphToolkit::BuildPreviewProfile(const FVoxelLandSerializedProgr
 	return true;
 }
 
+namespace
+{
+template <typename T> bool M4PreviewArraysEqual(const TArray<T>& A, const TArray<T>& B)
+{
+	if (A.Num() != B.Num())
+	{
+		return false;
+	}
+	for (int32 Index = 0; Index < A.Num(); ++Index)
+	{
+		if (!T::StaticStruct()->CompareScriptStruct(&A[Index], &B[Index], 0))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool M4PreviewSourceEqual(const FVoxelLandGraphSnapshot& A, const FVoxelLandGraphSnapshot& B)
+{
+	if (A.SourceVersion != B.SourceVersion || !M4PreviewArraysEqual(A.Parameters, B.Parameters)
+		|| !M4PreviewArraysEqual(A.Nodes, B.Nodes) || !M4PreviewArraysEqual(A.Links, B.Links)
+		|| A.Functions.Num() != B.Functions.Num())
+	{
+		return false;
+	}
+	for (int32 Index = 0; Index < A.Functions.Num(); ++Index)
+	{
+		const FVoxelLandGraphFunctionSnapshot& Left = A.Functions[Index];
+		const FVoxelLandGraphFunctionSnapshot& Right = B.Functions[Index];
+		if (Left.AssetPath != Right.AssetPath || Left.SourceVersion != Right.SourceVersion
+			|| Left.OutputType != Right.OutputType || Left.OutputNode != Right.OutputNode
+			|| Left.OutputPin != Right.OutputPin || !M4PreviewArraysEqual(Left.Inputs, Right.Inputs)
+			|| !M4PreviewArraysEqual(Left.Nodes, Right.Nodes) || !M4PreviewArraysEqual(Left.Links, Right.Links))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void M4InspectionAppendOverrides(FString& Out, const TCHAR* Label, const FVoxelLandM4ControlSnapshot& Control)
+{
+	Out += FString::Printf(TEXT("%s source/program/LUT hashes: %lld / %lld / %lld (LUT v%d)\n"), Label,
+		Control.Payload.SourceFingerprint, Control.Payload.ProgramFingerprint, Control.CookedCurve.SamplesHash,
+		Control.CookedCurve.BakeVersion);
+	Out += FString::Printf(TEXT("%s overrides:"), Label);
+	if (Control.Overrides.IsEmpty())
+	{
+		Out += TEXT(" defaults");
+	}
+	for (const FVoxelLandParameterOverride& Override : Control.Overrides)
+	{
+		const FString Id = Override.ParameterId.ToString();
+		switch (Override.Type)
+		{
+			case EVoxelLandGraphValueType::Float:
+				Out += FString::Printf(TEXT(" %s=%.9g"), *Id, double(Override.FloatValue));
+				break;
+			case EVoxelLandGraphValueType::Int32:
+				Out += FString::Printf(TEXT(" %s=%d"), *Id, Override.IntValue);
+				break;
+			case EVoxelLandGraphValueType::Bool:
+				Out += FString::Printf(TEXT(" %s=%s"), *Id, Override.BoolValue ? TEXT("true") : TEXT("false"));
+				break;
+			default:
+				Out += FString::Printf(TEXT(" %s=<unsupported>"), *Id);
+				break;
+		}
+	}
+	Out += TEXT("\n");
+}
+}
+
+bool FVoxelLandGraphToolkit::IsM4PreviewCurrent(const FVoxelLandPreviewWork& Work) const
+{
+	UVoxelLandM4WorldConfig* Config = Work.M4Config.Get();
+	if (!Config || Config != M4PreviewConfig || !Work.M4Snapshot || !Config->MatchesPreviewSnapshot(*Work.M4Snapshot)
+		|| Config->Continental.Graph != Work.M4Continental.Get() || Config->Mountain.Graph != Work.M4Mountain.Get()
+		|| Config->Peaks.Graph != Work.M4Peaks.Get())
+	{
+		return false;
+	}
+	FString Error;
+	FVoxelLandM4WorldSnapshot Current;
+	if (!Config->CaptureSnapshot(Current, Error))
+	{
+		return false;
+	}
+	const FVoxelLandM4ControlSnapshot* A[] = {
+		&Work.M4Snapshot->Continental, &Work.M4Snapshot->Mountain, &Work.M4Snapshot->Peaks};
+	const FVoxelLandM4ControlSnapshot* B[] = {&Current.Continental, &Current.Mountain, &Current.Peaks};
+	for (int32 Index = 0; Index < 3; ++Index)
+	{
+		if (!M4PreviewSourceEqual(A[Index]->Source, B[Index]->Source)
+			|| !FVoxelLandSerializedProgram::StaticStruct()->CompareScriptStruct(
+				&A[Index]->Payload, &B[Index]->Payload, 0))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+void FVoxelLandGraphToolkit::StartM4Preview()
+{
+	if (bStopped || bPIE || bReloadPaused)
+	{
+		return;
+	}
+	CancelPreview();
+	M4StageDiagnostics = TEXT("M4 stages: generating; earlier inspector values are stale.");
+	M4InspectionDetails.Reset();
+	bNoisePreview = false;
+	if (PreviewWork)
+	{
+		bPreviewRequested = true;
+		Status = TEXT("Generating M4 terrain; previous preview is stale.");
+		return;
+	}
+	if (!M4PreviewConfig)
+	{
+		Status = TEXT("Stale preview: select an M4 world configuration.");
+		return;
+	}
+	TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> Lease;
+	if (M4PreviewConfig->bUnlimited)
+	{
+		Lease = VoxelLandM4Preparation::Reserve();
+	}
+	else if (!VoxelLandM4Preparation::EnsureCoordinatorReady())
+	{
+		Status = TEXT("Stale preview: M4 shared prepass coordinator is unavailable.");
+		return;
+	}
+	if (M4PreviewConfig->bUnlimited && !Lease)
+	{
+		Status = TEXT("Stale preview: M4 prepass admission budget is exhausted.");
+		return;
+	}
+	const TSharedPtr<const FVoxelLandM4GridLease, ESPMode::ThreadSafe> ValidationLease =
+		VoxelLandM4Preparation::ReserveValidation();
+	if (!ValidationLease)
+	{
+		Status = TEXT("Stale preview: M4 snapshot validation capacity is exhausted.");
+		return;
+	}
+	FString Error;
+	auto Snapshot = MakeShared<FVoxelLandM4WorldSnapshot, ESPMode::ThreadSafe>();
+	if (!M4PreviewConfig->CaptureSnapshot(*Snapshot, Error))
+	{
+		Status = FString::Printf(TEXT("Error; previous preview is stale: %s"), *Error);
+		return;
+	}
+	TArray<TWeakObjectPtr<UObject>> Dependencies;
+	const FVoxelLandM4ControlSnapshot* Controls[] = {&Snapshot->Continental, &Snapshot->Mountain, &Snapshot->Peaks};
+	for (const FVoxelLandM4ControlSnapshot* Control : Controls)
+	{
+		for (const FVoxelLandGraphFunctionSnapshot& Function : Control->Source.Functions)
+		{
+			UObject* Dependency = FSoftObjectPath(Function.AssetPath).ResolveObject();
+			if (!Dependency)
+			{
+				Status = TEXT("Stale preview: a graph function dependency is unavailable.");
+				return;
+			}
+			Dependencies.AddUnique(Dependency);
+		}
+	}
+	M4FunctionDependencies = MoveTemp(Dependencies);
+	M4FunctionPresentationRevision = FVoxelLandEditorOperatorRegistry::GetRevision();
+	if (bM4Inspection && Snapshot->Domain.Mode != EVoxelLandM4DomainMode::Finite)
+	{
+		Status = TEXT("2 km inspection requires a finite prepass height grid; select finite mode.");
+		return;
+	}
+	// The inspection profile is a distinct descriptor. Preserve the authored
+	// snapshot separately for the freshness check; do not modify the asset.
+	auto ExecutionSnapshot = MakeShared<FVoxelLandM4WorldSnapshot, ESPMode::ThreadSafe>(*Snapshot);
+	if (bM4Inspection)
+	{
+		ExecutionSnapshot->VoxelSizeCm = VoxelLandM4Inspection::VoxelSizeCm;
+	}
+	const int32 Horizontal = FMath::Min(Snapshot->HorizontalRadius, 2);
+	const int32 Vertical = FMath::Min(Snapshot->VerticalRadius, 2);
+	const TSharedRef<TAtomic<bool>, ESPMode::ThreadSafe> Cancel = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(false);
+	PreviewCancel = Cancel;
+	const TSharedRef<FVoxelLandPreviewWork, ESPMode::ThreadSafe> Work =
+		MakeShared<FVoxelLandPreviewWork, ESPMode::ThreadSafe>();
+	Work->bM4 = true;
+	Work->bM4Inspection = bM4Inspection;
+	Work->M4ValidationLease = ValidationLease;
+	Work->M4Snapshot = Snapshot;
+	Work->M4ExecutionSnapshot = ExecutionSnapshot;
+	Work->M4Config = M4PreviewConfig;
+	Work->M4Continental = M4PreviewConfig->Continental.Graph;
+	Work->M4Mountain = M4PreviewConfig->Mountain.Graph;
+	Work->M4Peaks = M4PreviewConfig->Peaks.Graph;
+	Work->PreviewRevision = PreviewRevision;
+	Work->SourceRevision = Revision;
+	Work->VoxelSize = float(ExecutionSnapshot->VoxelSizeCm);
+	Work->ChunkCount = (2 * Horizontal + 1) * (2 * Horizontal + 1) * 2 * Vertical;
+#if WITH_DEV_AUTOMATION_TESTS
+	Work->SeedForTests = Snapshot->Seed;
+	++PreviewStartCountForTests;
+#endif
+	PreviewWork = Work;
+	SemanticChangeTime = FPlatformTime::Seconds();
+	Status = TEXT("Generating M4 terrain; previous preview is stale.");
+	WorkerTasks.Add(Async(EAsyncExecution::ThreadPool, [Work, Lease, Cancel, Horizontal, Vertical]() {
+		const double Started = FPlatformTime::Seconds();
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;
+		auto IsCancelled = [&Cancel] {
+			return Cancel->Load();
+		};
+		if (VoxelLandM4PreviewCurves::Bake(*Work->M4ExecutionSnapshot, IsCancelled, Work->Error)
+			&& VoxelLandM4Preparation::Prepare(
+				*Work->M4ExecutionSnapshot, Lease, Work->M4ValidationLease, IsCancelled, Generator, Work->Error))
+		{
+			const TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> Grid = Generator->GetM4HeightGrid();
+			if (Grid)
+			{
+				Grid->GetHeightRangeQ8(Work->M4MinHeightQ8, Work->M4MaxHeightQ8);
+				Grid->GetBoundsCm(Work->M4MinX, Work->M4MinY, Work->M4MaxX, Work->M4MaxY);
+				Work->bHasM4StageStats = Grid->GetStageStats(Work->M4StageStats);
+				Work->bHasM4HeightRange = true;
+				if (!VoxelLandM4StageMap::Build(*Grid, IsCancelled, Work->M4StagePixels))
+				{
+					Work->Error = TEXT("M4 stage map sampling failed or was cancelled");
+					Work->GenerationMs = (FPlatformTime::Seconds() - Started) * 1000.0;
+					Work->Done.Store(true);
+					return;
+				}
+			}
+			if (Work->bM4Inspection)
+			{
+				const int32 BandQ8 =
+					Work->M4ExecutionSnapshot->bOverhangEnabled && Work->M4ExecutionSnapshot->OverhangAmplitudeQ8 > 0
+						? Work->M4ExecutionSnapshot->OverhangBandQ8
+						: 0;
+				const auto& Detail = Work->M4ExecutionSnapshot->HeightDetail;
+				const int32 DetailAmplitudeQ8 = Detail.bEnabled ? Detail.AmplitudeQ8 : 0;
+				if (!Grid
+					|| !VoxelLandM4Inspection::VerticalChunkRange(Work->M4MinHeightQ8, Work->M4MaxHeightQ8, BandQ8,
+						DetailAmplitudeQ8, Work->M4MinChunkZ, Work->M4MaxChunkZ))
+				{
+					Work->Error = TEXT(
+						"2 km inspection exceeds the 16-chunk vertical cap or supported Z range, including clearance.");
+				}
+				else
+				{
+					Work->ChunkCount = 9 * (Work->M4MaxChunkZ - Work->M4MinChunkZ + 1);
+					Work->bSuccess = FVoxelLandPreviewJob::RunPreparedRange(Generator, 1, Work->M4MinChunkZ,
+						Work->M4MaxChunkZ, Cancel, Work->Meshes, Work->Error, VoxelLandM4Inspection::MaxMeshBytes);
+					if (Work->bSuccess && Work->Meshes.IsEmpty())
+					{
+						Work->bSuccess = false;
+						Work->Error =
+							TEXT("2 km inspection generated no visible surface; check terrain and domain bounds.");
+					}
+				}
+			}
+			else
+			{
+				Work->bSuccess = FVoxelLandPreviewJob::RunPrepared(
+					Generator, Horizontal, Vertical, Cancel, Work->Meshes, Work->Error);
+			}
+		}
+		Work->GenerationMs = (FPlatformTime::Seconds() - Started) * 1000.0;
+		Work->Done.Store(true);
+	}));
+}
+
 void FVoxelLandGraphToolkit::StartPreview()
 {
+	if (bM4Preview)
+	{
+		StartM4Preview();
+		return;
+	}
 	if (bStopped || bPIE || bReloadPaused)
 	{
 		return;
@@ -2637,6 +3305,97 @@ bool FVoxelLandGraphToolkit::PublishNoisePreview(const FVoxelLandPreviewWork& Fi
 	return true;
 }
 
+const FSlateBrush* FVoxelLandGraphToolkit::GetM4StageBrush() const
+{
+	return &M4StageBrush;
+}
+
+const FSlateBrush* FVoxelLandGraphToolkit::GetM4ControlsBrush() const
+{
+	return &M4ControlsBrush;
+}
+
+bool FVoxelLandGraphToolkit::PublishM4ControlMaps(const FVoxelLandM4StageStats& Stats)
+{
+	if (!Stats.bHasControlMaps)
+	{
+		return false;
+	}
+	constexpr int32 R = FVoxelLandM4StageStats::ControlMapResolution;
+	constexpr int32 Width = 3 * R;
+	UTexture2D* Texture = M4ControlsTexture.Get();
+	if (!Texture)
+	{
+		Texture = UTexture2D::CreateTransient(Width, R, PF_B8G8R8A8);
+	}
+	if (!Texture || !Texture->GetPlatformData() || Texture->GetPlatformData()->Mips.IsEmpty())
+	{
+		return false;
+	}
+	uint8* Destination = static_cast<uint8*>(Texture->GetPlatformData()->Mips[0].BulkData.Lock(LOCK_READ_WRITE));
+	if (!Destination)
+	{
+		Texture->GetPlatformData()->Mips[0].BulkData.Unlock();
+		return false;
+	}
+	for (int32 Y = 0; Y < R; ++Y)
+	{
+		for (int32 Channel = 0; Channel < 3; ++Channel)
+		{
+			for (int32 X = 0; X < R; ++X)
+			{
+				const uint8 Gray = Stats.ControlMaps[Channel][Y * R + X];
+				const int32 Offset = (Y * Width + Channel * R + X) * 4;
+				Destination[Offset] = Destination[Offset + 1] = Destination[Offset + 2] = Gray;
+				Destination[Offset + 3] = 255;
+			}
+		}
+	}
+	Texture->GetPlatformData()->Mips[0].BulkData.Unlock();
+	Texture->SRGB = true;
+	Texture->NeverStream = true;
+	Texture->Filter = TF_Nearest;
+	Texture->UpdateResource();
+	M4ControlsTexture = Texture;
+	M4ControlsBrush.SetResourceObject(Texture);
+	M4ControlsBrush.SetImageSize(FVector2D(Width, R));
+	return true;
+}
+
+bool FVoxelLandGraphToolkit::PublishM4StageMap(const TArray<uint8>& Pixels)
+{
+	constexpr int32 Resolution = VoxelLandM4StageMap::Resolution;
+	if (Pixels.Num() != Resolution * Resolution * 4)
+	{
+		return false;
+	}
+	UTexture2D* Texture = M4StageTexture.Get();
+	if (!Texture)
+	{
+		Texture = UTexture2D::CreateTransient(Resolution, Resolution, PF_B8G8R8A8);
+	}
+	if (!Texture || !Texture->GetPlatformData() || Texture->GetPlatformData()->Mips.IsEmpty())
+	{
+		return false;
+	}
+	void* Destination = Texture->GetPlatformData()->Mips[0].BulkData.Lock(LOCK_READ_WRITE);
+	if (!Destination)
+	{
+		Texture->GetPlatformData()->Mips[0].BulkData.Unlock();
+		return false;
+	}
+	FMemory::Memcpy(Destination, Pixels.GetData(), Pixels.Num());
+	Texture->GetPlatformData()->Mips[0].BulkData.Unlock();
+	Texture->SRGB = true;
+	Texture->NeverStream = true;
+	Texture->Filter = TF_Nearest;
+	Texture->UpdateResource();
+	M4StageTexture = Texture;
+	M4StageBrush.SetResourceObject(Texture);
+	M4StageBrush.SetImageSize(FVector2D(Resolution, Resolution));
+	return true;
+}
+
 bool FVoxelLandGraphToolkit::PublishPreview(const FVoxelLandPreviewWork& Finished)
 {
 	const double UploadStart = FPlatformTime::Seconds();
@@ -2672,6 +3431,127 @@ bool FVoxelLandGraphToolkit::PublishPreview(const FVoxelLandPreviewWork& Finishe
 	if (PreviewViewport)
 	{
 		PreviewViewport->SetTerrainBounds(TerrainBounds);
+	}
+	if (Finished.bM4 && Finished.M4Snapshot)
+	{
+		const FVoxelLandM4WorldSnapshot& Snapshot = *Finished.M4Snapshot;
+		if (Finished.bHasM4HeightRange)
+		{
+			const bool bMapPublished = PublishM4StageMap(Finished.M4StagePixels);
+			if (!bMapPublished)
+			{
+				M4StageBrush.SetResourceObject(nullptr);
+				M4StageTexture = nullptr;
+			}
+			M4StageDiagnostics = FString::Printf(
+				TEXT(
+					"M4 global-stage inspector (completed CPU prepass): grid XY [%lld,%lld] to [%lld,%lld] cm, %d x %d cells, spacing %lld cm; stored height range %.2f to %.2f cm. Erosion %s. Range excludes overhang and final smoothing."),
+				Finished.M4MinX, Finished.M4MinY, Finished.M4MaxX, Finished.M4MaxY, Snapshot.Domain.CellsX,
+				Snapshot.Domain.CellsY, Snapshot.Domain.GridSpacingCm, double(Finished.M4MinHeightQ8) / 256.0,
+				double(Finished.M4MaxHeightQ8) / 256.0,
+				Snapshot.Domain.bGlobalErosion ? TEXT("enabled") : TEXT("disabled"));
+			M4StageDiagnostics +=
+				bMapPublished
+					? TEXT(
+						  "\nHeight map: black = observed minimum, white = maximum; constant height = mid-gray. Left to right is +X, top to bottom is -Y. The image reflects the last published finite M4 preview and may be stale while inputs change. Height detail, overhang and smoothing are excluded.")
+					: TEXT("\nHeight map unavailable: image allocation or upload failed.");
+			if (Finished.bHasM4StageStats)
+			{
+				const FVoxelLandM4StageStats& S = Finished.M4StageStats;
+				if (PublishM4ControlMaps(S))
+				{
+					M4StageDiagnostics += TEXT(
+						"\nPre-erosion control maps below, left to right: continental, mountain, peaks. Black is 0, white is 65535; +X right, +Y up. Each is a 32×32 grid-sample thumbnail using floor indices; small features may be missed.");
+				}
+				else
+				{
+					M4StageDiagnostics += TEXT("\nPre-erosion control map image unavailable.");
+				}
+				M4StageDiagnostics += FString::Printf(
+					TEXT(
+						"\nObserved %d samples: continental [%u,%u], mountain [%u,%u], peaks [%u,%u] (normalized uint16); base height [%.2f,%.2f] cm before erosion."),
+					S.SampleCount, uint32(S.ContinentalMin), uint32(S.ContinentalMax), uint32(S.MountainMin),
+					uint32(S.MountainMax), uint32(S.PeaksMin), uint32(S.PeaksMax), double(S.BaseHeightMinQ8) / 256.0,
+					double(S.BaseHeightMaxQ8) / 256.0);
+				M4StageDiagnostics += FString::Printf(
+					TEXT(
+						"\nControl mean (normalized uint16): continental %.1f, mountain %.1f, peaks %.1f; endpoint counts (0 / 65535): continental %d / %d, mountain %d / %d, peaks %d / %d."),
+					double(S.ContinentalSum) / S.SampleCount, double(S.MountainSum) / S.SampleCount,
+					double(S.PeaksSum) / S.SampleCount, S.ContinentalZeroCount, S.ContinentalMaxCount,
+					S.MountainZeroCount, S.MountainMaxCount, S.PeaksZeroCount, S.PeaksMaxCount);
+				M4StageDiagnostics += FString::Printf(
+					TEXT(
+						"\nErosion change: %d / %d grid samples changed; signed range %.2f to %.2f cm, total absolute change %.2f cm. This compares final global height with base height and includes unchanged samples in the range."),
+					S.ErosionChangedCount, S.SampleCount, double(S.ErosionDeltaMinQ8) / 256.0,
+					double(S.ErosionDeltaMaxQ8) / 256.0, double(S.ErosionAbsDeltaSumQ8) / 256.0);
+			}
+			else
+			{
+				M4StageDiagnostics += TEXT(" Per-control observations unavailable for this grid.");
+			}
+		}
+		else
+		{
+			M4StageBrush.SetResourceObject(nullptr);
+			M4StageTexture = nullptr;
+			M4StageDiagnostics =
+				TEXT("M4 local mode: no global prepass grid is generated. Per-control ranges are not measured.");
+		}
+		if (Finished.bM4Inspection)
+		{
+			FVector CameraLocation = FVector::ZeroVector;
+			FRotator CameraRotation = FRotator::ZeroRotator;
+			float CameraFov = 0.f;
+			FIntPoint Resolution = FIntPoint::ZeroValue;
+			const FVector Target(VoxelLandM4Inspection::ChunkSizeCm / 2.0, VoxelLandM4Inspection::ChunkSizeCm / 2.0,
+				(double(Finished.M4MinHeightQ8) + double(Finished.M4MaxHeightQ8)) / 512.0);
+			const bool bCameraReady =
+				PreviewViewport && PreviewViewport->SetInspectionCamera(Target)
+				&& PreviewViewport->GetCameraDetails(CameraLocation, CameraRotation, CameraFov, Resolution);
+			M4InspectionDetails = FString::Printf(
+				TEXT(
+					"M4 2 km inspection (visual acceptance not assessed)\nConfiguration: %s\nSeed: %lld\nInspection voxel: 800 cm; LOD 0; XY chunks -1..1; Z chunks %d..%d\nGlobal prepass height: %.2f..%.2f cm; overhang band: %d Q8 cm; height detail bound: %d Q8 cm\nRHI: %s; viewport: %d x %d\nCamera location cm: %s; rotation: %s; horizontal FOV: %.2f degrees; camera ready: %s\n"),
+				*M4PreviewConfig->GetPathName(), Snapshot.Seed, Finished.M4MinChunkZ, Finished.M4MaxChunkZ,
+				double(Finished.M4MinHeightQ8) / 256.0, double(Finished.M4MaxHeightQ8) / 256.0,
+				Snapshot.bOverhangEnabled && Snapshot.OverhangAmplitudeQ8 > 0 ? Snapshot.OverhangBandQ8 : 0,
+				Snapshot.HeightDetail.bEnabled ? Snapshot.HeightDetail.AmplitudeQ8 : 0, *FApp::GetGraphicsRHI(),
+				Resolution.X, Resolution.Y, *CameraLocation.ToString(), *CameraRotation.ToString(), CameraFov,
+				bCameraReady ? TEXT("yes") : TEXT("no"));
+			// Curves in the execution snapshot are freshly baked from the
+			// captured keys; saved asset LUTs may legitimately be stale.
+			const FVoxelLandM4WorldSnapshot& Executed = *Finished.M4ExecutionSnapshot;
+			M4InspectionDetails += TEXT(
+				"Curve hashes below describe the in-memory preview bake; save the config before using it at runtime or cooking.\n");
+			M4InspectionAppendOverrides(M4InspectionDetails, TEXT("Continental"), Executed.Continental);
+			M4InspectionAppendOverrides(M4InspectionDetails, TEXT("Mountain"), Executed.Mountain);
+			M4InspectionAppendOverrides(M4InspectionDetails, TEXT("Peaks"), Executed.Peaks);
+			M4InspectionDetails += VoxelLandM4Inspection::DescribeSnapshot(Snapshot);
+			M4InspectionDetails +=
+				FString::Printf(TEXT("Control graph assets: continental=%s; mountain=%s; peaks=%s\n"),
+					*GetPathNameSafe(Finished.M4Continental.Get()), *GetPathNameSafe(Finished.M4Mountain.Get()),
+					*GetPathNameSafe(Finished.M4Peaks.Get()));
+			M4InspectionDetails += TEXT(
+				"Retain these graph/config assets, their function dependencies and exact source/dependency revisions; the printed hashes identify inputs but do not embed program or LUT bytes and are not a saved world.\n");
+			for (int32 Z = Finished.M4MinChunkZ; Z <= Finished.M4MaxChunkZ; ++Z)
+			{
+				for (int32 Y = -1; Y <= 1; ++Y)
+				{
+					for (int32 X = -1; X <= 1; ++X)
+					{
+						M4InspectionDetails += FString::Printf(
+							TEXT("Chunk (%d,%d,%d): min (%d,%d,%d), max (%d,%d,%d) cm\n"), X, Y, Z,
+							X * VoxelLandM4Inspection::ChunkSizeCm, Y * VoxelLandM4Inspection::ChunkSizeCm,
+							Z * VoxelLandM4Inspection::ChunkSizeCm, (X + 1) * VoxelLandM4Inspection::ChunkSizeCm,
+							(Y + 1) * VoxelLandM4Inspection::ChunkSizeCm, (Z + 1) * VoxelLandM4Inspection::ChunkSizeCm);
+					}
+				}
+			}
+			M4InspectionDetails += TEXT(
+				"Record a screenshot and review silhouette, ridges and valleys; no visual acceptance is inferred. This is a bounded target, not a 2 km streamed horizon.");
+			M4StageDiagnostics += bCameraReady
+									? TEXT(" Inspection view configured; copy details and capture an image manually.")
+									: TEXT(" Inspection camera unavailable; no view has been established.");
+		}
 	}
 #if WITH_DEV_AUTOMATION_TESTS
 	++PreviewPublishCountForTests;
@@ -2770,10 +3650,53 @@ void FVoxelLandGraphToolkit::ProcessCompileWork()
 		return;
 	}
 	const TSharedPtr<FVoxelLandCompileWork, ESPMode::ThreadSafe> Finished = MoveTemp(CompileWork);
-	if (!bPIE && Finished->Revision == Revision && Finished->TargetRevision == PreviewTargetRevision && !
-	    bCompileRequested)
+	bool bNamedStillCurrent = true;
+	UVoxelLandM4ControlGraph* Named = Finished->bNamedM4 ? Cast<UVoxelLandM4ControlGraph>(Asset) : nullptr;
+	if (Finished->bNamedM4)
 	{
-		if (Finished->bSuccess)
+		FVoxelLandGraphSnapshot Current;
+		FString CaptureError;
+		bNamedStillCurrent = Named && Named->CaptureSnapshot(Current, CaptureError)
+						  && FVoxelLandProgramCodec::SourceFingerprint(Current) == Finished->SourceHash
+						  && Named->GetOutputId(EVoxelLandM4ControlChannel::Continental) == Finished->NamedOutputIds[0]
+						  && Named->GetOutputId(EVoxelLandM4ControlChannel::Mountain) == Finished->NamedOutputIds[1]
+						  && Named->GetOutputId(EVoxelLandM4ControlChannel::Peaks) == Finished->NamedOutputIds[2];
+	}
+	if (!bStopped && !bPIE && !bReloadPaused && bNamedStillCurrent && Finished->Revision == Revision
+		&& Finished->TargetRevision == PreviewTargetRevision && !bCompileRequested)
+	{
+		if (Finished->bNamedM4)
+		{
+			FVoxelLandSerializedProgram* Outputs[] = {
+				&Named->ContinentalProgram, &Named->MountainProgram, &Named->PeaksProgram};
+			bool bChanged = false;
+			for (int32 I = 0; I < 3; ++I)
+			{
+				FVoxelLandSerializedProgram NewValue =
+					Finished->bSuccess ? MoveTemp(Finished->NamedPrograms[I]) : FVoxelLandSerializedProgram();
+				bChanged |= !FVoxelLandSerializedProgram::StaticStruct()->CompareScriptStruct(Outputs[I], &NewValue, 0);
+				*Outputs[I] = MoveTemp(NewValue);
+			}
+			if (bChanged)
+			{
+				Named->MarkPackageDirty();
+				M4ControlGraphChanged.Broadcast(Named);
+			}
+			LastCompileMs = Finished->CompileMs;
+			if (!Finished->bSuccess)
+			{
+				Status = FString::Printf(TEXT("Error; M4 preview stale: %s"), *Finished->Error);
+			}
+			else if (bM4Preview)
+			{
+				StartM4Preview();
+			}
+			else
+			{
+				Status = TEXT("M4 control outputs compiled. Select an M4 config to preview terrain.");
+			}
+		}
+		else if (Finished->bSuccess)
 		{
 			ErrorDiagnostic = FVoxelLandGraphDiagnostic();
 			if (Finished->bNodePreview)
@@ -2794,6 +3717,10 @@ void FVoxelLandGraphToolkit::ProcessCompileWork()
 			ErrorDiagnostic = Finished->Diagnostic;
 			Status = FString::Printf(TEXT("Error; preview stale: %s"), *Finished->Error);
 		}
+	}
+	if (Finished->bNamedM4 && !bNamedStillCurrent && !bStopped && !bPIE && !bReloadPaused && !bCompileRequested)
+	{
+		Status = TEXT("Stale M4 compile discarded: control source or output IDs changed.");
 	}
 	if (bCompileRequested && !bPIE)
 	{
@@ -2816,6 +3743,28 @@ void FVoxelLandGraphToolkit::ProcessPreviewWork()
 		if (!Finished->bSuccess)
 		{
 			Status = FString::Printf(TEXT("Error; previous preview is stale: %s"), *Finished->Error);
+		}
+		else if (Finished->bM4 && !IsM4PreviewCurrent(*Finished))
+		{
+			Status = TEXT("Stale M4 preview: configuration or control graph changed during generation.");
+		}
+		else if (Finished->bM4)
+		{
+			// Material is presentation only. Resolve the current value after generation,
+			// then recheck identity because synchronous loading can re-enter editor code.
+			const UVoxelLandMaterialSetup* Setup = M4PreviewConfig->MaterialSetup.LoadSynchronous();
+			UMaterialInterface* Material =
+				Setup && Setup->FormatVersion == 1 ? Setup->Material.LoadSynchronous() : nullptr;
+			if (bStopped || bPIE || bReloadPaused || Finished->PreviewRevision != PreviewRevision
+				|| Finished->SourceRevision != Revision || !IsM4PreviewCurrent(*Finished))
+			{
+				Status = TEXT("Stale M4 preview: source changed while loading the material.");
+			}
+			else
+			{
+				ApplyPreviewMaterial(Material);
+				PublishPreview(*Finished);
+			}
 		}
 		else if (Finished->bNoise2D)
 		{
@@ -2921,6 +3870,12 @@ bool FVoxelLandGraphToolkit::PollJobs(float)
 	WorkerTasks.RemoveAll([](const TFuture<void>& Task) { return Task.IsReady(); });
 	PollFunctionPalette();
 	const uint64 CurrentPresentationRevision = FVoxelLandEditorOperatorRegistry::GetRevision();
+	if (bM4Preview && !M4FunctionDependencies.IsEmpty()
+		&& M4FunctionPresentationRevision != CurrentPresentationRevision)
+	{
+		M4FunctionPresentationRevision = CurrentPresentationRevision;
+		StartM4Preview();
+	}
 	if (PaletteWidget && PresentationRevision != CurrentPresentationRevision)
 	{
 		PresentationRevision = CurrentPresentationRevision;

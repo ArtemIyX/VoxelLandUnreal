@@ -1,10 +1,14 @@
 #include "VoxelLandEditor.h"
+#include "VoxelLandM4EditorBake.h"
 #include "Operators/VoxelLandOperator.h"
 #include "AssetToolsModule.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "AssetTypeActions_Base.h"
 #include "Data/Assets/VoxelLandTerrainGraph.h"
 #include "Data/Assets/VoxelLandGraphFunction.h"
+#include "Data/Assets/VoxelLandM4WorldConfig.h"
+#include "Data/Assets/VoxelLandM4ControlGraph.h"
+#include "Data/Structs/VoxelLandM4WorldSnapshot.h"
 #include "Graph/VoxelLandGraphToolkit.h"
 #include "Graph/VoxelLandGraphPinFactory.h"
 #include "Graph/VoxelLandWorldSettingsDetails.h"
@@ -13,6 +17,10 @@
 #include "Graph/VoxelLandGraphCompiler.h"
 #include "Graph/VoxelLandProgramCodec.h"
 #include "Generation/VoxelLandGenerator.h"
+#include "Generation/VoxelLandM4ControlGrid.h"
+#include "Generation/VoxelLandM4FixedLattice.h"
+#include "World/VoxelLandM4OverrideValidation.h"
+#include "Generation/VoxelLandM4CurveBake.h"
 #include "Async/Async.h"
 #include "UObject/ObjectSaveContext.h"
 #include "VoxelLandAlgo.h"
@@ -24,6 +32,174 @@
 #include "Brushes/SlateImageBrush.h"
 
 #define LOCTEXT_NAMESPACE "FVoxelLandEditorModule"
+
+namespace VoxelLandM4Editor
+{
+bool CompileNamedGraph(UVoxelLandM4ControlGraph& Graph, FString& Error)
+{
+	if (!IsInGameThread())
+	{
+		Error = TEXT("M4 named graph compilation requires the game thread");
+		return false;
+	}
+	FVoxelLandGraphSnapshot Source;
+	FVoxelLandGraphSnapshot Projections[3];
+	const EVoxelLandM4ControlChannel Channels[] = {EVoxelLandM4ControlChannel::Continental,
+		EVoxelLandM4ControlChannel::Mountain, EVoxelLandM4ControlChannel::Peaks};
+	bool bCaptured = Graph.CaptureSnapshot(Source, Error);
+	for (int32 Index = 0; bCaptured && Index < 3; ++Index)
+	{
+		bCaptured = Graph.ProjectSnapshot(Source, Channels[Index], Projections[Index], Error);
+	}
+	FVoxelLandSerializedProgram Programs[3];
+	const bool bCompiled = bCaptured && Async(EAsyncExecution::ThreadPool, [&Projections, &Programs, &Error] {
+		for (int32 Index = 0; Index < 3; ++Index)
+		{
+			FVoxelLandProgramDraft Draft;
+			TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
+			if (!FVoxelLandGraphCompiler::Compile(Projections[Index], Draft, Error))
+			{
+				return false;
+			}
+			if (const FVoxelLandError Failure = FVoxelLandProgram::Validate(Draft, Program))
+			{
+				Error = Failure.Message;
+				return false;
+			}
+			if (const FVoxelLandError Failure = VoxelLandM4ControlGrid::ValidateProgram(*Program))
+			{
+				Error = Failure.Message;
+				return false;
+			}
+			if (!FVoxelLandProgramCodec::Pack(Projections[Index], *Program, Programs[Index], Error))
+			{
+				return false;
+			}
+		}
+		return true;
+	}).Get();
+	if (!bCompiled)
+	{
+		const bool bHadPrograms = !Graph.ContinentalProgram.Instructions.IsEmpty()
+							   || !Graph.MountainProgram.Instructions.IsEmpty()
+							   || !Graph.PeaksProgram.Instructions.IsEmpty();
+		Graph.ContinentalProgram = {};
+		Graph.MountainProgram = {};
+		Graph.PeaksProgram = {};
+		if (bHadPrograms)
+		{
+			Graph.MarkPackageDirty();
+		}
+		return false;
+	}
+	const bool bChanged =
+		!FVoxelLandSerializedProgram::StaticStruct()->CompareScriptStruct(&Graph.ContinentalProgram, &Programs[0], 0)
+		|| !FVoxelLandSerializedProgram::StaticStruct()->CompareScriptStruct(&Graph.MountainProgram, &Programs[1], 0)
+		|| !FVoxelLandSerializedProgram::StaticStruct()->CompareScriptStruct(&Graph.PeaksProgram, &Programs[2], 0);
+	Graph.ContinentalProgram = MoveTemp(Programs[0]);
+	Graph.MountainProgram = MoveTemp(Programs[1]);
+	Graph.PeaksProgram = MoveTemp(Programs[2]);
+	if (bChanged)
+	{
+		Graph.MarkPackageDirty();
+	}
+	return true;
+}
+
+bool BakeWorldConfig(UVoxelLandM4WorldConfig& Config, FString& Error)
+{
+	if (!IsInGameThread())
+	{
+		Error = TEXT("M4 configuration baking requires the game thread");
+		return false;
+	}
+	TSet<UVoxelLandM4ControlGraph*> NamedGraphs;
+	const FVoxelLandM4ControlConfig* Controls[] = {&Config.Continental, &Config.Mountain, &Config.Peaks};
+	for (const FVoxelLandM4ControlConfig* Control : Controls)
+	{
+		if (UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Control->Graph))
+		{
+			NamedGraphs.Add(Named);
+		}
+	}
+	for (UVoxelLandM4ControlGraph* Named : NamedGraphs)
+	{
+		if (!CompileNamedGraph(*Named, Error))
+		{
+			Config.ClearBakedCurves();
+			return false;
+		}
+	}
+	FVoxelLandM4WorldSnapshot Snapshot;
+	if (!Config.CaptureSnapshot(Snapshot, Error))
+	{
+		Config.ClearBakedCurves();
+		return false;
+	}
+	TArray<int32> Baked[3];
+	const bool bBaked = Async(EAsyncExecution::ThreadPool, [&Snapshot, &Baked, &Error]() {
+		const FVoxelLandM4ControlSnapshot* Channels[] = {&Snapshot.Continental, &Snapshot.Mountain, &Snapshot.Peaks};
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Channels); ++Index)
+		{
+			const FVoxelLandM4ControlSnapshot& Channel = *Channels[Index];
+			TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
+			if (!FVoxelLandProgramCodec::Load(Channel.Source, Channel.Payload, Program, Error))
+			{
+				return false;
+			}
+			if (const FVoxelLandError Validation = VoxelLandM4ControlGrid::ValidateProgram(*Program))
+			{
+				Error = Validation.Message;
+				return false;
+			}
+			if (Snapshot.UnlimitedBackend == EVoxelLandM4UnlimitedBackend::FixedLattice)
+			{
+				if (!VoxelLandM4OverrideValidation::Validate(Channel, Error))
+				{
+					return false;
+				}
+				FVoxelLandGeneratorSettings Settings;
+				Settings.Program = Program;
+				VoxelLandM4OverrideValidation::BuildProfile(Channel, Snapshot.VoxelSizeCm, Settings.Profile);
+				TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe> Generator;
+				if (const FVoxelLandError Failure = FVoxelLandGenerator::Create(Settings, Generator))
+				{
+					Error = Failure.Message;
+					return false;
+				}
+				if (const FVoxelLandError Failure = VoxelLandM4FixedLattice::Validate(*Generator))
+				{
+					Error = Failure.Message;
+					return false;
+				}
+			}
+			TArray<FVoxelLandM4CurveKey> Keys;
+			Keys.Reserve(Channel.CurveKeys.Num());
+			for (const FVoxelLandM4CurveAuthoringKey& Key : Channel.CurveKeys)
+			{
+				FVoxelLandM4CurveKey& Target = Keys.AddDefaulted_GetRef();
+				Target.InputQ16 = uint16(Key.InputQ16);
+				Target.Output = Key.OutputQ8;
+			}
+			TSharedPtr<const FVoxelLandM4CurveLut, ESPMode::ThreadSafe> Curve;
+			if (!VoxelLandM4CurveBake::Bake(Keys, -512000000, 512000000, Baked[Index], Curve, Error))
+			{
+				return false;
+			}
+		}
+		return true;
+	}).Get();
+	if (!bBaked
+		|| !Config.SetBakedCurves(Baked[0], Baked[1], Baked[2], int32(VoxelLandM4CurveBake::AlgorithmVersion), Error))
+	{
+		// Never retain previously valid LUTs when the current source cannot be
+		// baked. This also protects direct callers, not only the PreSave hook.
+		Config.ClearBakedCurves();
+		return false;
+	}
+	return true;
+}
+}
 
 namespace
 {
@@ -48,17 +224,13 @@ public:
 		}
 	}
 
-	void StopEditors()
+	void QuiesceEditors()
 	{
 		for (const TWeakPtr<FVoxelLandGraphToolkit>& Weak : Editors)
 		{
 			if (TSharedPtr<FVoxelLandGraphToolkit> Editor = Weak.Pin())
 			{
-				Editor->Stop();
-				if (!Editor->CloseWindow(EAssetEditorCloseReason::AssetEditorHostClosed))
-				{
-					UE_LOG(LogTemp, Warning, TEXT("VoxelLand graph editor declined to close during module shutdown"));
-				}
+				Editor->QuiesceForModuleShutdown();
 			}
 		}
 		Editors.Reset();
@@ -66,6 +238,13 @@ public:
 
 private:
 	TArray<TWeakPtr<FVoxelLandGraphToolkit>> Editors;
+};
+
+class FVoxelLandM4ControlGraphAssetActions : public FVoxelLandGraphAssetActions
+{
+public:
+	virtual FText GetName() const override { return LOCTEXT("M4ControlGraphAsset", "VoxelLand M4 Control Graph"); }
+	virtual UClass* GetSupportedClass() const override { return UVoxelLandM4ControlGraph::StaticClass(); }
 };
 
 class FVoxelLandFunctionAssetActions : public FVoxelLandGraphAssetActions
@@ -93,6 +272,7 @@ void FVoxelLandEditorModule::StartupModule()
 		};
 		AddIcon(TEXT("VoxelLandTerrainGraph"), TEXT("TerrainGraph"));
 		AddIcon(TEXT("VoxelLandWorldSettings"), TEXT("WorldSettings"));
+		AddIcon(TEXT("VoxelLandM4WorldConfig"), TEXT("WorldSettings"));
 		AddIcon(TEXT("VoxelLandMaterialSetup"), TEXT("MaterialSetup"));
 		FSlateStyleRegistry::RegisterSlateStyle(*Style);
 	}
@@ -140,6 +320,8 @@ void FVoxelLandEditorModule::StartupModule()
 	AssetTools.RegisterAssetTypeActions(GraphAssetActions.ToSharedRef());
 	FunctionAssetActions = MakeShared<FVoxelLandFunctionAssetActions>();
 	AssetTools.RegisterAssetTypeActions(FunctionAssetActions.ToSharedRef());
+	M4ControlGraphAssetActions = MakeShared<FVoxelLandM4ControlGraphAssetActions>();
+	AssetTools.RegisterAssetTypeActions(M4ControlGraphAssetActions.ToSharedRef());
 	PreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddRaw(this, &FVoxelLandEditorModule::OnObjectPreSave);
 	FunctionPropertyHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this,
 		&FVoxelLandEditorModule::OnFunctionPropertyChanged);
@@ -157,11 +339,15 @@ void FVoxelLandEditorModule::ShutdownModule()
 	FCoreUObjectDelegates::OnObjectsReplaced.Remove(FunctionReplacedHandle);
 	if (GraphAssetActions.IsValid())
 	{
-		StaticCastSharedPtr<FVoxelLandGraphAssetActions>(GraphAssetActions)->StopEditors();
+		StaticCastSharedPtr<FVoxelLandGraphAssetActions>(GraphAssetActions)->QuiesceEditors();
 	}
 	if (FunctionAssetActions.IsValid())
 	{
-		StaticCastSharedPtr<FVoxelLandFunctionAssetActions>(FunctionAssetActions)->StopEditors();
+		StaticCastSharedPtr<FVoxelLandFunctionAssetActions>(FunctionAssetActions)->QuiesceEditors();
+	}
+	if (M4ControlGraphAssetActions.IsValid())
+	{
+		StaticCastSharedPtr<FVoxelLandM4ControlGraphAssetActions>(M4ControlGraphAssetActions)->QuiesceEditors();
 	}
 	if (GraphAssetActions.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("AssetTools")))
 	{
@@ -173,6 +359,13 @@ void FVoxelLandEditorModule::ShutdownModule()
 		FModuleManager::GetModuleChecked<FAssetToolsModule>(TEXT("AssetTools")).Get().UnregisterAssetTypeActions(
 			FunctionAssetActions.ToSharedRef());
 	}
+	if (M4ControlGraphAssetActions.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("AssetTools")))
+	{
+		FModuleManager::GetModuleChecked<FAssetToolsModule>(TEXT("AssetTools"))
+			.Get()
+			.UnregisterAssetTypeActions(M4ControlGraphAssetActions.ToSharedRef());
+	}
+	M4ControlGraphAssetActions.Reset();
 	FunctionAssetActions.Reset();
 	GraphAssetActions.Reset();
 	if (FModuleManager::Get().IsModuleLoaded(TEXT("PropertyEditor")))
@@ -228,6 +421,68 @@ void FVoxelLandEditorModule::OnFunctionObjectsReplaced(const TMap<UObject*, UObj
 
 void FVoxelLandEditorModule::OnObjectPreSave(UObject* Object, FObjectPreSaveContext Context)
 {
+	if (UVoxelLandM4WorldConfig* Config = Cast<UVoxelLandM4WorldConfig>(Object))
+	{
+		if (!Context.IsFirstConcurrentSave())
+		{
+			return;
+		}
+		if (Context.IsCooking())
+		{
+			Config->SetCookPreparationResult(false);
+		}
+		FString Error;
+		const bool bBaked = VoxelLandM4Editor::BakeWorldConfig(*Config, Error);
+		if (Context.IsCooking())
+		{
+			Config->SetCookPreparationResult(bBaked);
+		}
+		if (!bBaked)
+		{
+			if (Context.IsCooking())
+			{
+				UE_LOG(LogTemp, Error, TEXT("VoxelLand M4 configuration %s cannot cook: %s"), *Config->GetPathName(),
+					*Error);
+			}
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("VoxelLand M4 configuration %s is not baked: %s"), *Config->GetPathName(),
+					*Error);
+			}
+		}
+		return;
+	}
+	if (UVoxelLandM4ControlGraph* Named = Cast<UVoxelLandM4ControlGraph>(Object))
+	{
+		if (!Context.IsFirstConcurrentSave())
+		{
+			return;
+		}
+		if (Context.IsCooking())
+		{
+			Named->SetCookPreparationResult(false);
+		}
+		FString Error;
+		const bool bCompiled = VoxelLandM4Editor::CompileNamedGraph(*Named, Error);
+		if (Context.IsCooking())
+		{
+			Named->SetCookPreparationResult(bCompiled);
+		}
+		if (!bCompiled)
+		{
+			if (Context.IsCooking())
+			{
+				UE_LOG(LogTemp, Error, TEXT("VoxelLand M4 control graph %s cannot cook: %s"), *Named->GetPathName(),
+					*Error);
+			}
+			else
+			{
+				UE_LOG(LogTemp, Warning, TEXT("VoxelLand M4 control graph %s is not compiled: %s"),
+					*Named->GetPathName(), *Error);
+			}
+		}
+		return;
+	}
 	UVoxelLandTerrainGraph* Graph = Cast<UVoxelLandTerrainGraph>(Object);
 	if (!Graph || Graph->IsA<UVoxelLandGraphFunction>() || !Context.IsFirstConcurrentSave())
 	{

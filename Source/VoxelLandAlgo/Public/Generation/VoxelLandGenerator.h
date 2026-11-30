@@ -8,10 +8,15 @@
 #include "Data/Structs/VoxelLandProgramDraft.h"
 #include "Data/Structs/VoxelLandZoneProfile.h"
 #include "Generation/VoxelLandGeneratorSettings.h"
+#include "Data/Structs/VoxelLandM4OverhangConfig.h"
+#include "Data/Structs/VoxelLandM4HeightDetailConfig.h"
 
 class IVoxelLandOperator;
 class FVoxelLandOperatorRegistrySnapshot;
 class FVoxelLandWorkerContext;
+class FVoxelLandM4HeightGrid;
+struct FVoxelLandM4UnlimitedConfig;
+struct FVoxelLandM4SmoothSettings;
 struct FVoxelLandWorkerContextImpl;
 
 // Copies and validates the draft before publishing it. Safe to share across workers.
@@ -41,9 +46,41 @@ class VOXELLANDALGO_API FVoxelLandGenerator : public TSharedFromThis<FVoxelLandG
 public:
 	static FVoxelLandError Create(const FVoxelLandGeneratorSettings& Settings,
 		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Transitional explicit height-field source. The VM's pure code is not run;
+	// only its optional built-in Smooth Density stage is retained. External operators and filters
+	// are not supported. Existing Create is unchanged.
+	static FVoxelLandError CreateM4HeightField(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Explicit, independently seeded 3D Perlin detail; disabled is bit-identical.
+	static FVoxelLandError CreateM4HeightField(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig& Overhang,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// Explicit final filter independent of the control graph. Its version is validated.
+	static FVoxelLandError CreateM4HeightField(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig& Overhang, const FVoxelLandM4SmoothSettings& Smooth,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	static FVoxelLandError CreateM4HeightField(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig& Overhang, const FVoxelLandM4HeightDetailConfig& Detail,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	static FVoxelLandError CreateM4HeightField(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig& Overhang, const FVoxelLandM4SmoothSettings& Smooth,
+		const FVoxelLandM4HeightDetailConfig& Detail,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	// M4 without global erosion; bounded by the VM's exact integer coordinate range.
+	static FVoxelLandError CreateM4Unlimited(const FVoxelLandGeneratorSettings& Settings,
+		const FVoxelLandM4UnlimitedConfig& Config,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
 	FVoxelLandError CreateWorker(TUniquePtr<FVoxelLandWorkerContext>& OutWorker) const;
     // Proof-only hint; chunk sampling still runs and remains authoritative.
     EVoxelLandChunkClassification ClassifyChunkBeforeSampling(const FVoxelLandChunkKey& Key) const;
+	// Thread-safe read-only demand gate. M3 returns success and retains its
+	// existing scheduler validation; M4 checks padded/filter/stencil XY and Z.
+	FVoxelLandError ValidateM4ChunkDemand(const FVoxelLandChunkKey& Key) const;
 	FVoxelLandError GenerateChunk(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
 		TSharedPtr<const FVoxelLandChunkData, ESPMode::ThreadSafe>& OutChunk) const;
 	FVoxelLandError GenerateChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
@@ -61,9 +98,24 @@ public:
 	FVoxelLandError EvaluateSamplesRaw(
 		TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker, TArray<float>& OutValues) const;
 	const FVoxelLandZoneProfile& GetProfile() const { return Profile; }
+	bool IsM4Unlimited() const { return M4Unlimited.IsValid(); }
 	const FVoxelLandProgram& GetProgram() const { return *Program; }
+	// Immutable resolved values used by the versioned fixed-lattice control backend.
+	TConstArrayView<float> GetResolvedFloatParameters() const { return FloatParameters; }
+	TConstArrayView<int32> GetResolvedIntParameters() const { return IntParameters; }
+	TConstArrayView<uint64> GetResolvedSeeds() const { return FullSeeds; }
+	// Finite M4 height grids remain immutable and retain their resource lease.
+	// Returns null for M3 and chunk-local M4 generators.
+	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> GetM4HeightGrid() const { return M4HeightGrid; }
 
 private:
+	static FVoxelLandError CreateInternal(const FVoxelLandGeneratorSettings& Settings,
+		TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> HeightGrid, bool bNormalizeSlope,
+		const FVoxelLandM4OverhangConfig* Overhang,
+		TSharedPtr<const FVoxelLandGenerator, ESPMode::ThreadSafe>& OutGenerator);
+	FVoxelLandError GenerateM4Density(const FVoxelLandChunkKey& Key, int32 Axis, int32 Offset,
+		FVoxelLandWorkerContext& Worker, TArray<int16>& OutDensity, TFunctionRef<bool()> IsCancelled) const;
+	FVoxelLandError ValidateM4Footprint(const FVoxelLandChunkKey& Key, int32 Axis, int32 Offset) const;
 	FVoxelLandError EvaluateToWorkerBuffer(TConstArrayView<FVector3f> Positions, FVoxelLandWorkerContext& Worker) const;
 	FVoxelLandError GenerateExpandedDensity(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker, TFunctionRef<bool()> IsCancelled) const;
 	FVoxelLandError GenerateExternalFilteredChunkCancellable(const FVoxelLandChunkKey& Key, FVoxelLandWorkerContext& Worker,
@@ -74,6 +126,15 @@ private:
 	FVoxelLandGenerator(const FVoxelLandGenerator&) = delete;
 	FVoxelLandGenerator& operator=(const FVoxelLandGenerator&) = delete;
 	TSharedPtr<const FVoxelLandProgram, ESPMode::ThreadSafe> Program;
+	TSharedPtr<const FVoxelLandM4HeightGrid, ESPMode::ThreadSafe> M4HeightGrid;
+	TSharedPtr<const FVoxelLandM4UnlimitedConfig, ESPMode::ThreadSafe> M4Unlimited;
+	TSharedPtr<const FVoxelLandGeneratorSettings, ESPMode::ThreadSafe> M4UnlimitedSettings;
+	bool bM4NormalizeSlope = false;
+	FVoxelLandM4OverhangConfig M4Overhang;
+	int32 M4OverhangSeed = 0;
+	bool bM4FixedLatticeShaping = false;
+	FVoxelLandM4HeightDetailConfig M4HeightDetail;
+	int32 M4HeightDetailSeed = 0;
 	FVoxelLandZoneProfile Profile;
 	FVoxelLandBackendOptions Options;
 	bool bSmoothEnabled = false;

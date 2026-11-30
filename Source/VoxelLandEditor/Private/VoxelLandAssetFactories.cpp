@@ -1,7 +1,9 @@
 #include "VoxelLandAssetFactories.h"
 #include "Data/Assets/VoxelLandTerrainGraph.h"
+#include "Data/Assets/VoxelLandM4ControlGraph.h"
 #include "Data/Assets/VoxelLandGraphFunction.h"
 #include "Data/Assets/VoxelLandWorldSettings.h"
+#include "Data/Assets/VoxelLandM4WorldConfig.h"
 #include "Data/Assets/VoxelLandMaterialSetup.h"
 
 UVoxelLandTerrainGraphFactory::UVoxelLandTerrainGraphFactory()
@@ -15,6 +17,19 @@ UObject* UVoxelLandTerrainGraphFactory::FactoryCreateNew(UClass* InClass, UObjec
 	EObjectFlags Flags, UObject*, FFeedbackContext*)
 {
 	return NewObject<UVoxelLandTerrainGraph>(Parent, InClass, Name, Flags | RF_Transactional);
+}
+
+UVoxelLandM4ControlGraphFactory::UVoxelLandM4ControlGraphFactory()
+{
+	SupportedClass = UVoxelLandM4ControlGraph::StaticClass();
+	bCreateNew = true;
+	bEditAfterNew = true;
+}
+
+UObject* UVoxelLandM4ControlGraphFactory::FactoryCreateNew(
+	UClass* InClass, UObject* Parent, FName Name, EObjectFlags Flags, UObject*, FFeedbackContext*)
+{
+	return NewObject<UVoxelLandM4ControlGraph>(Parent, InClass, Name, Flags | RF_Transactional);
 }
 
 UVoxelLandGraphFunctionFactory::UVoxelLandGraphFunctionFactory()
@@ -41,6 +56,19 @@ UObject* UVoxelLandWorldSettingsFactory::FactoryCreateNew(UClass* InClass, UObje
 	EObjectFlags Flags, UObject*, FFeedbackContext*)
 {
 	return NewObject<UVoxelLandWorldSettings>(Parent, InClass, Name, Flags | RF_Transactional);
+}
+
+UVoxelLandM4WorldConfigFactory::UVoxelLandM4WorldConfigFactory()
+{
+	SupportedClass = UVoxelLandM4WorldConfig::StaticClass();
+	bCreateNew = true;
+	bEditAfterNew = true;
+}
+
+UObject* UVoxelLandM4WorldConfigFactory::FactoryCreateNew(
+	UClass* InClass, UObject* Parent, FName Name, EObjectFlags Flags, UObject*, FFeedbackContext*)
+{
+	return NewObject<UVoxelLandM4WorldConfig>(Parent, InClass, Name, Flags | RF_Transactional);
 }
 
 UVoxelLandMaterialSetupFactory::UVoxelLandMaterialSetupFactory()
